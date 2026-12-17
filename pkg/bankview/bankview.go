@@ -211,6 +211,9 @@ type Publisher struct {
 	// the length every earlier snapshot holds, or installs a new array.
 	recent   []*View
 	listener func(Level, *View)
+	// feedListener receives lifecycle notifications alongside listener without
+	// altering PubSub. Callbacks run under p.mu and must not block.
+	feedListener *FeedListener
 	// rootOnly marks views that PublishFallback installed before replay
 	// published any bank of its own.
 	rootOnly bool
@@ -225,9 +228,28 @@ func (p *Publisher) SetListener(fn func(Level, *View)) {
 	p.mu.Unlock()
 }
 
+// FeedListener receives non-blocking bank lifecycle notifications for the
+// in-node update feed without altering the primary PubSub listener.
+type FeedListener struct {
+	OnLevel   func(Level, *View)
+	OnAbandon func(fromSlot uint64)
+	OnReset   func()
+}
+
+// SetFeedListener registers fl alongside the PubSub listener. Callbacks run on
+// the writer's goroutine under the publisher lock, so they must not block.
+func (p *Publisher) SetFeedListener(fl *FeedListener) {
+	p.mu.Lock()
+	p.feedListener = fl
+	p.mu.Unlock()
+}
+
 func (p *Publisher) notifyLocked(level Level, v *View) {
 	if p.listener != nil && v != nil {
 		p.listener(level, v)
+	}
+	if p.feedListener != nil && p.feedListener.OnLevel != nil && v != nil {
+		p.feedListener.OnLevel(level, v)
 	}
 }
 
@@ -242,9 +264,15 @@ func (p *Publisher) Reset(accts Accounts) {
 	p.rootOnly = false
 	if accts == nil {
 		p.cur.Store(nil)
+		if p.feedListener != nil && p.feedListener.OnReset != nil {
+			p.feedListener.OnReset()
+		}
 		return
 	}
 	p.storeLocked(&snapshot{gen: accts.Generation(), accounts: accts})
+	if p.feedListener != nil && p.feedListener.OnReset != nil {
+		p.feedListener.OnReset()
+	}
 }
 
 // PublishProcessed makes view the processed bank.
@@ -330,6 +358,38 @@ func (p *Publisher) MarkNotarized(slot uint64, blockID solana.Hash) {
 	}
 }
 
+// MarkNotarizedByBlockhash promotes the retained view matching (slot, blockhash)
+// to Notarized for pre-Alpenglow cryptographically verified delegated finality.
+// It notifies the primary PubSub listener (keeping unary CONFIRMED queries in
+// sync) without invoking the Alpenglow BlockID feedListener.
+func (p *Publisher) MarkNotarizedByBlockhash(slot uint64, blockhash solana.Hash) bool {
+	if slot == 0 || blockhash == (solana.Hash{}) {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cur := p.cur.Load()
+	if cur == nil {
+		return false
+	}
+	if old := cur.views[Notarized]; old != nil && old.Slot >= slot {
+		return false
+	}
+	for i := len(p.recent) - 1; i >= 0; i-- {
+		v := p.recent[i]
+		if v.Slot == slot && v.Blockhash == blockhash {
+			next := *cur
+			next.views[Notarized] = v
+			p.storeLocked(&next)
+			if p.listener != nil {
+				p.listener(Notarized, v)
+			}
+			return true
+		}
+	}
+	return false
+}
+
 // MarkFinalized selects the newest retained view at or below slot as
 // finalized. Replay calls it with a slot its fold gate already verified.
 func (p *Publisher) MarkFinalized(slot uint64) {
@@ -366,7 +426,15 @@ func (p *Publisher) markAtOrBelow(level Level, slot uint64) {
 	p.storeLocked(&next)
 	for l := Notarized; l <= level; l++ {
 		if next.views[l] == v && cur.views[l] != v {
-			p.notifyLocked(l, v)
+			// Always notify feedListener for Finalized when MarkDurable jumps
+			// straight to Durable so Hub finalizes (with BlockID) before Durable.
+			// Keep implied Notarized suppressed on MarkFinalized so pre-Alpenglow
+			// MarkFinalized does not falsely trigger Alpenglow notarizationSeen.
+			if l == level || l == Finalized {
+				p.notifyLocked(l, v)
+			} else if p.listener != nil && v != nil {
+				p.listener(l, v)
+			}
 		}
 	}
 	if level == Durable {
@@ -426,6 +494,9 @@ func (p *Publisher) Abandon(fromSlot uint64) {
 	}
 	next.gen = cur.accounts.Generation()
 	p.storeLocked(&next)
+	if p.feedListener != nil && p.feedListener.OnAbandon != nil {
+		p.feedListener.OnAbandon(fromSlot)
+	}
 	p.notifyLocked(Processed, next.views[Processed])
 }
 

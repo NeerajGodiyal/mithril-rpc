@@ -42,7 +42,7 @@ type GlobalCtx struct {
 	leaderSchedule             *leaderschedule.LeaderSchedule // compatibility schedule installed by SetLeaderSchedule
 	leaderSchedules            map[uint64]*leaderschedule.LeaderSchedule
 	calcUnixTimeForClockSysvar bool
-	manageLeaderSchedule       bool
+	manageLeaderSchedule       atomic.Bool
 	pendingStakeMutex          sync.Mutex // Protects pendingNewStakePubkeys
 	// stakeIndexFileMutex serializes every read and write of the stake pubkey
 	// index file with the cache made from it: an append, a rewrite and a load
@@ -320,11 +320,11 @@ func CalcUnixTimeForClockSysvar() bool {
 }
 
 func SetManageLeaderSchedule(manageLeaderSchedule bool) {
-	instance.manageLeaderSchedule = manageLeaderSchedule
+	instance.manageLeaderSchedule.Store(manageLeaderSchedule)
 }
 
 func ManageLeaderSchedule() bool {
-	return instance.manageLeaderSchedule
+	return instance.manageLeaderSchedule.Load()
 }
 
 func SetLeaderSchedule(ls *leaderschedule.LeaderSchedule) {

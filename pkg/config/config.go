@@ -32,6 +32,29 @@ func ApplyDefaults(v *viper.Viper) {
 	v.SetDefault("harmonic.strategy", "fba")
 	v.SetDefault("harmonic.commission_bps", 0)
 	v.SetDefault("harmonic.num_workers", 8)
+	v.SetDefault("feed.enabled", false)
+	v.SetDefault("feed.grpc_listen", "127.0.0.1:10000")
+	v.SetDefault("feed.token_file", "")
+	v.SetDefault("feed.tls_cert_file", "")
+	v.SetDefault("feed.tls_key_file", "")
+	v.SetDefault("feed.modules", []string{})
+	v.SetDefault("feed.max_subscribers", 16)
+	v.SetDefault("feed.max_connections", 0) // 0 = auto max(128, max_subscribers*4)
+	v.SetDefault("feed.max_keys_per_subscriber", 10000)
+	v.SetDefault("feed.max_union_keys", 100000)
+	v.SetDefault("feed.allow_all_transactions", false)
+	v.SetDefault("feed.allow_all_accounts", false)
+	v.SetDefault("feed.capture_queue_blocks", 64)
+	v.SetDefault("feed.subscriber_queue_mb", 64)
+	v.SetDefault("feed.resume_slots", 512)
+	v.SetDefault("feed.resume_mb", 1024)
+	v.SetDefault("feed.resume_grace", "2m")
+	v.SetDefault("feed.max_bank_capture_mb", 128)
+	v.SetDefault("feed.max_recv_msg_mb", 4)
+	v.SetDefault("feed.max_send_msg_mb", 64)
+	v.SetDefault("feed.full_tx_metadata", true)
+	v.SetDefault("feed.stream_intra_slot", false)
+	v.SetDefault("feed.history_resume", true)
 }
 
 // LedgerConfig holds ledger-related configuration (matches Firedancer [ledger] section)
@@ -252,6 +275,33 @@ type ValidatorConfig struct {
 	TPUMaxBufferedTransactions  int    `toml:"tpu_max_buffered_transactions" mapstructure:"tpu_max_buffered_transactions"`
 }
 
+// FeedConfig holds in-node update feed and private Yellowstone gRPC adapter configuration.
+type FeedConfig struct {
+	Enabled              bool     `toml:"enabled" mapstructure:"enabled"`
+	GrpcListen           string   `toml:"grpc_listen" mapstructure:"grpc_listen"`
+	TokenFile            string   `toml:"token_file" mapstructure:"token_file"`
+	TLSCertFile          string   `toml:"tls_cert_file" mapstructure:"tls_cert_file"`
+	TLSKeyFile           string   `toml:"tls_key_file" mapstructure:"tls_key_file"`
+	Modules              []string `toml:"modules" mapstructure:"modules"`
+	MaxSubscribers       int      `toml:"max_subscribers" mapstructure:"max_subscribers"`
+	MaxConnections       int      `toml:"max_connections" mapstructure:"max_connections"`
+	MaxKeysPerSubscriber int      `toml:"max_keys_per_subscriber" mapstructure:"max_keys_per_subscriber"`
+	MaxUnionKeys         int      `toml:"max_union_keys" mapstructure:"max_union_keys"`
+	AllowAllTransactions bool     `toml:"allow_all_transactions" mapstructure:"allow_all_transactions"`
+	AllowAllAccounts     bool     `toml:"allow_all_accounts" mapstructure:"allow_all_accounts"`
+	CaptureQueueBlocks   int      `toml:"capture_queue_blocks" mapstructure:"capture_queue_blocks"`
+	SubscriberQueueMB    int      `toml:"subscriber_queue_mb" mapstructure:"subscriber_queue_mb"`
+	ResumeSlots          int      `toml:"resume_slots" mapstructure:"resume_slots"`
+	ResumeMB             int      `toml:"resume_mb" mapstructure:"resume_mb"`
+	ResumeGrace          string   `toml:"resume_grace" mapstructure:"resume_grace"`
+	MaxBankCaptureMB     int      `toml:"max_bank_capture_mb" mapstructure:"max_bank_capture_mb"`
+	MaxRecvMsgMB         int      `toml:"max_recv_msg_mb" mapstructure:"max_recv_msg_mb"`
+	MaxSendMsgMB         int      `toml:"max_send_msg_mb" mapstructure:"max_send_msg_mb"`
+	FullTxMetadata       bool     `toml:"full_tx_metadata" mapstructure:"full_tx_metadata"`
+	StreamIntraSlot      bool     `toml:"stream_intra_slot" mapstructure:"stream_intra_slot"`
+	HistoryResume        bool     `toml:"history_resume" mapstructure:"history_resume"`
+}
+
 // Config holds all configuration options for Mithril (Firedancer-style hierarchy)
 type Config struct {
 	// Top-level (matches Firedancer style)
@@ -271,6 +321,7 @@ type Config struct {
 	Development  DevelopmentConfig  `toml:"development" mapstructure:"development"`
 	Reporting    ReportingConfig    `toml:"reporting" mapstructure:"reporting"`
 	Log          LogConfig          `toml:"log" mapstructure:"log"`
+	Feed         FeedConfig         `toml:"feed" mapstructure:"feed"`
 }
 
 // ConfigFile holds the path to the config file (set via --config flag)

@@ -363,7 +363,16 @@ func (fetcher *RpcClient) GetSlotProcessedWithTimeout(timeout time.Duration) (ui
 
 // GetSlotWithTimeoutAndCommitment returns the current slot with specified commitment and timeout.
 func (fetcher *RpcClient) GetSlotWithTimeoutAndCommitment(timeout time.Duration, commitment rpc.CommitmentType) (uint64, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return fetcher.GetSlotWithContextAndCommitment(context.Background(), timeout, commitment)
+}
+
+// GetSlotWithContextAndCommitment returns the current slot with specified commitment,
+// deriving its timeout from parent ctx so shutdown cancels in-flight RPCs promptly.
+func (fetcher *RpcClient) GetSlotWithContextAndCommitment(parent context.Context, timeout time.Duration, commitment rpc.CommitmentType) (uint64, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	slot, err := fetcher.client.GetSlot(ctx, commitment)
@@ -371,6 +380,25 @@ func (fetcher *RpcClient) GetSlotWithTimeoutAndCommitment(timeout time.Duration,
 		return 0, err
 	}
 	return slot, nil
+}
+
+// GetLatestBlockhashWithContext returns the cluster's latest (slot, blockhash)
+// at the specified commitment level using a single lightweight RPC call.
+func (fetcher *RpcClient) GetLatestBlockhashWithContext(parent context.Context, timeout time.Duration, commitment rpc.CommitmentType) (uint64, solana.Hash, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
+	res, err := fetcher.client.GetLatestBlockhash(ctx, commitment)
+	if err != nil {
+		return 0, solana.Hash{}, err
+	}
+	if res == nil || res.Value == nil {
+		return 0, solana.Hash{}, fmt.Errorf("empty getLatestBlockhash response")
+	}
+	return res.Context.Slot, res.Value.Blockhash, nil
 }
 
 func (fetcher *RpcClient) DownloadBlocksToFile(outDir string, slot uint64, num int64) {
