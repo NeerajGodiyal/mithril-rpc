@@ -2,6 +2,7 @@ package arena
 
 import (
 	"sync/atomic"
+	"unsafe"
 )
 
 // Arena is a generic arena allocator that pre-allocates a slice and provides
@@ -88,6 +89,23 @@ func (a *Arena[T]) Used() uint64 {
 // Capacity returns the number of items the arena holds before falling back to the heap.
 func (a *Arena[T]) Capacity() uint64 {
 	return a.capacity
+}
+
+// ContainsSlice reports whether s's backing storage lies within this arena's
+// preallocated pool. Returns false for nil arena or empty slices.
+func (a *Arena[T]) ContainsSlice(s []T) bool {
+	if a == nil || len(s) == 0 || len(a.pool) == 0 {
+		return false
+	}
+	var zero T
+	elemSize := unsafe.Sizeof(zero)
+	if elemSize == 0 {
+		return false
+	}
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(a.pool)))
+	end := base + uintptr(len(a.pool))*elemSize
+	ptr := uintptr(unsafe.Pointer(unsafe.SliceData(s)))
+	return ptr >= base && ptr < end
 }
 
 // Overflow returns heap-allocated element and allocation counts since the last

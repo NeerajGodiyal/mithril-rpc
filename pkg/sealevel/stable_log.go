@@ -1,9 +1,6 @@
 package sealevel
 
 import (
-	"encoding/base64"
-	"fmt"
-
 	"github.com/gagliardetto/solana-go"
 )
 
@@ -14,7 +11,7 @@ import (
 // history capture, or a debug transaction.
 
 func (execCtx *ExecutionCtx) logConsumed(program solana.PublicKey, consumed, available uint64) {
-	execCtx.Log.Log(fmt.Sprintf("Program %s consumed %d of %d compute units", program, consumed, available))
+	logProgramConsumed(execCtx.Log, program, consumed, available)
 }
 
 // logReturn writes the return data set when program finished, whoever set
@@ -23,7 +20,7 @@ func (execCtx *ExecutionCtx) logConsumed(program solana.PublicKey, consumed, ava
 func (execCtx *ExecutionCtx) logReturn(program solana.PublicKey) {
 	_, data := execCtx.TransactionContext.ReturnData()
 	if len(data) > 0 {
-		execCtx.Log.Log("Program return: " + program.String() + " " + base64.StdEncoding.EncodeToString(data))
+		logProgramReturn(execCtx.Log, program, data)
 	}
 }
 

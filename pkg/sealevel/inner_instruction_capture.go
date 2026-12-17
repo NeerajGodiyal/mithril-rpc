@@ -12,7 +12,10 @@ const (
 	maxRecordedInnerInstructionBytes = maxRecordedInnerInstructions * (MaxCpiInstructionDataLen + MaxCpiInstructionAccounts)
 )
 
-var errInnerInstructionCaptureLimit = errors.New("inner instruction capture limit exceeded")
+var (
+	errInnerInstructionCaptureLimit = errors.New("inner instruction capture limit exceeded")
+	emptyInnerBytes                 = []byte{}
+)
 
 // EnableBoundedInnerInstructions enables optional bounded CPI capture on a
 // fresh execution context, before any instruction executes. The default
@@ -20,6 +23,22 @@ var errInnerInstructionCaptureLimit = errors.New("inner instruction capture limi
 func (execCtx *ExecutionCtx) EnableBoundedInnerInstructions() {
 	execCtx.RecordInnerInstructions = true
 	execCtx.boundedInnerInstructions = true
+}
+
+// RecordedInnerInstructionBytes returns the total Data + Accounts byte count
+// across execCtx.InnerInstrs in O(1) when bounded capture is enabled.
+func (execCtx *ExecutionCtx) RecordedInnerInstructionBytes() int {
+	if execCtx == nil || len(execCtx.InnerInstrs) == 0 {
+		return 0
+	}
+	if execCtx.boundedInnerInstructions {
+		return execCtx.innerInstructionBytes
+	}
+	n := 0
+	for i := range execCtx.InnerInstrs {
+		n += len(execCtx.InnerInstrs[i].Data) + len(execCtx.InnerInstrs[i].Accounts)
+	}
+	return n
 }
 
 // recordInnerInstruction reports whether it appended an entry.
@@ -37,12 +56,51 @@ func (execCtx *ExecutionCtx) recordInnerInstruction(data []byte, instructionAcct
 		execCtx.innerInstructionBytes += len(data) + len(instructionAccts)
 	}
 
-	acctIdxs := make([]uint8, len(instructionAccts))
-	for i, account := range instructionAccts {
-		acctIdxs[i] = uint8(account.IndexInTransaction)
+	need := len(instructionAccts) + len(data)
+	var acctIdxs []uint8
+	var dataCopy []byte
+	if need > 0 {
+		if len(execCtx.innerSlab) < need {
+			if execCtx.SharedInnerSlab != nil {
+				chunkSize := 256
+				if execCtx.innerInstructionBytes >= 256 {
+					chunkSize = 1024
+				}
+				if need > chunkSize {
+					chunkSize = need
+				}
+				execCtx.innerSlab = execCtx.SharedInnerSlab.alloc(chunkSize)
+			} else {
+				chunkSize := 512
+				if need > chunkSize {
+					chunkSize = need
+				}
+				execCtx.innerSlab = make([]byte, chunkSize)
+			}
+		}
+		buf := execCtx.innerSlab[:need:need]
+		execCtx.innerSlab = execCtx.innerSlab[need:]
+		if len(instructionAccts) > 0 {
+			acctIdxs = buf[:len(instructionAccts):len(instructionAccts)]
+			for i, account := range instructionAccts {
+				acctIdxs[i] = uint8(account.IndexInTransaction)
+			}
+		} else {
+			acctIdxs = emptyInnerBytes
+		}
+		if len(data) > 0 {
+			dataCopy = buf[len(instructionAccts):need:need]
+			copy(dataCopy, data)
+		} else {
+			dataCopy = emptyInnerBytes
+		}
+	} else {
+		acctIdxs = emptyInnerBytes
+		dataCopy = emptyInnerBytes
 	}
-	dataCopy := make([]byte, len(data))
-	copy(dataCopy, data)
+	if execCtx.InnerInstrs == nil {
+		execCtx.InnerInstrs = make([]RecordedInnerInstr, 0, 4)
+	}
 	execCtx.InnerInstrs = append(execCtx.InnerInstrs, RecordedInnerInstr{
 		TopLevelIdx:    execCtx.currentTopLevelInstrIdx,
 		StackHeight:    uint8(execCtx.StackHeight() + 1),

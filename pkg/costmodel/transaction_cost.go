@@ -67,6 +67,83 @@ func EstimateTransactionCost(tx *solana.Transaction, feats *features.Features) (
 	return EstimatePreparedTransactionCost(tx, instrs, limits, feats), nil
 }
 
+// SimpleVoteUsageCost is the fixed Solana block-cost budget for simple vote
+// transactions (solana-cost-model SIMPLE_VOTE_USAGE_COST = 3428).
+const SimpleVoteUsageCost uint64 = 3428
+
+// countWriteLocksFast counts writable accounts arithmetically without
+// allocating a []solana.PublicKey slice.
+func countWriteLocksFast(tx *solana.Transaction) uint64 {
+	if tx == nil {
+		return 0
+	}
+	m := &tx.Message
+	h := m.Header
+	staticCount := len(m.AccountKeys)
+	if m.IsResolved() {
+		if nLookups := m.NumLookups(); nLookups <= staticCount {
+			staticCount -= nLookups
+		} else {
+			staticCount = 0
+		}
+	}
+	writableSigned := 0
+	if int(h.NumRequiredSignatures) > int(h.NumReadonlySignedAccounts) {
+		writableSigned = int(h.NumRequiredSignatures) - int(h.NumReadonlySignedAccounts)
+	}
+	if writableSigned > staticCount {
+		writableSigned = staticCount
+	}
+	unsignedCount := staticCount - int(h.NumRequiredSignatures)
+	writableUnsigned := 0
+	if unsignedCount > int(h.NumReadonlyUnsignedAccounts) {
+		writableUnsigned = unsignedCount - int(h.NumReadonlyUnsignedAccounts)
+	}
+	writableLookups := 0
+	if m.GetVersion() == solana.MessageVersionV0 && m.IsResolved() {
+		writableLookups = m.AddressTableLookups.NumWritableLookups()
+	}
+	total := writableSigned + writableUnsigned + writableLookups
+	if total < 0 {
+		return 0
+	}
+	return uint64(total)
+}
+
+// isSimpleVoteTx matches Solana's is_simple_vote_transaction rule: a legacy message
+// with at most two signatures and a single Vote program instruction.
+func isSimpleVoteTx(tx *solana.Transaction) bool {
+	if tx == nil {
+		return false
+	}
+	m := &tx.Message
+	if len(tx.Signatures) >= 3 || m.GetVersion() != solana.MessageVersionLegacy || len(m.Instructions) != 1 {
+		return false
+	}
+	idx := int(m.Instructions[0].ProgramIDIndex)
+	return idx < len(m.AccountKeys) && m.AccountKeys[idx] == addresses.VoteProgramAddr
+}
+
+// ActualTransactionCostUnits computes the exact protocol block-cost units
+// consumed by an executed transaction with zero heap allocations (used by
+// Yellowstone TransactionStatusMeta.cost_units field 17).
+func ActualTransactionCostUnits(tx *solana.Transaction, instrs []sealevel.Instruction, actualCU, loadedAccountsDataBytes uint64, feats *features.Features) uint64 {
+	if tx == nil {
+		return 0
+	}
+	if isSimpleVoteTx(tx) {
+		return SimpleVoteUsageCost
+	}
+	sigCost := signatureCost(tx, instrs, feats)
+	wlCost := writeLockCost(countWriteLocksFast(tx))
+	dataCost := instructionDataCost(tx)
+	var loadedCost uint64
+	if loadedAccountsDataBytes > 0 {
+		loadedCost = loadedAccountsDataSizeCost(uint32(min(loadedAccountsDataBytes, uint64(^uint32(0)))))
+	}
+	return sigCost + wlCost + dataCost + actualCU + loadedCost
+}
+
 // EstimatePreparedTransactionCost reuses successfully parsed instructions and
 // compute limits from the same immutable transaction and feature snapshot.
 func EstimatePreparedTransactionCost(tx *solana.Transaction, instrs []sealevel.Instruction, limits *sealevel.ComputeBudgetLimits, feats *features.Features) TransactionCost {

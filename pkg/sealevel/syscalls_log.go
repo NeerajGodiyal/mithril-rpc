@@ -1,10 +1,8 @@
 package sealevel
 
 import (
-	"bytes"
-	"encoding/base64"
-	"fmt"
-	"strings"
+	"encoding/binary"
+	"strconv"
 	"unicode/utf8"
 
 	//"github.com/Overclock-Validator/mithril/pkg/mlog"
@@ -15,8 +13,6 @@ import (
 )
 
 func SyscallLogImpl(vm sbpf.VM, ptr, strlen uint64) (uint64, error) {
-	//mlog.Log.Debugf("SyscallLog")
-
 	execCtx := executionCtx(vm)
 
 	cost := max(cu.CUSyscallBaseCost, strlen)
@@ -25,16 +21,23 @@ func SyscallLogImpl(vm sbpf.VM, ptr, strlen uint64) (uint64, error) {
 		return syscallCuErr()
 	}
 
-	buf := make([]byte, strlen)
-	if err = vm.Read(ptr, buf); err != nil {
-		return syscallErr(err)
-	}
-	if !utf8.Valid(buf) {
-		return syscallErr(SyscallErrInvalidString)
+	var mem []byte
+	if strlen == 0 {
+		if err = vm.Read(ptr, nil); err != nil {
+			return syscallErr(err)
+		}
+	} else {
+		mem, err = vm.Translate(ptr, strlen, false)
+		if err != nil {
+			return syscallErr(err)
+		}
+		if !utf8.Valid(mem) {
+			return syscallErr(SyscallErrInvalidString)
+		}
 	}
 
 	if !execCtx.logsDiscarded() {
-		execCtx.Log.Log("Program log: " + string(buf))
+		logPrefixedBytes(execCtx.Log, "Program log: ", mem)
 	}
 
 	return syscallSuccess(0)
@@ -42,9 +45,12 @@ func SyscallLogImpl(vm sbpf.VM, ptr, strlen uint64) (uint64, error) {
 
 var SyscallLog = sbpf.SyscallFunc2(SyscallLogImpl)
 
-func SyscallLog64Impl(vm sbpf.VM, r1, r2, r3, r4, r5 uint64) (uint64, error) {
-	//mlog.Log.Debugf("SyscallLog64")
+func appendHex0x(b []byte, v uint64) []byte {
+	b = append(b, '0', 'x')
+	return strconv.AppendUint(b, v, 16)
+}
 
+func SyscallLog64Impl(vm sbpf.VM, r1, r2, r3, r4, r5 uint64) (uint64, error) {
 	execCtx := executionCtx(vm)
 	err := execCtx.ComputeMeter.Consume(cu.CULog64Units)
 	if err != nil {
@@ -52,8 +58,18 @@ func SyscallLog64Impl(vm sbpf.VM, r1, r2, r3, r4, r5 uint64) (uint64, error) {
 	}
 
 	if !execCtx.logsDiscarded() {
-		msg := fmt.Sprintf("Program log: %#x, %#x, %#x, %#x, %#x", r1, r2, r3, r4, r5)
-		execCtx.Log.Log(msg)
+		var buf [140]byte
+		b := append(buf[:0], "Program log: "...)
+		b = appendHex0x(b, r1)
+		b = append(b, ", "...)
+		b = appendHex0x(b, r2)
+		b = append(b, ", "...)
+		b = appendHex0x(b, r3)
+		b = append(b, ", "...)
+		b = appendHex0x(b, r4)
+		b = append(b, ", "...)
+		b = appendHex0x(b, r5)
+		logCopyBytes(execCtx.Log, b)
 	}
 	return syscallSuccess(0)
 }
@@ -61,8 +77,6 @@ func SyscallLog64Impl(vm sbpf.VM, r1, r2, r3, r4, r5 uint64) (uint64, error) {
 var SyscallLog64 = sbpf.SyscallFunc5(SyscallLog64Impl)
 
 func SyscallLogCUsImpl(vm sbpf.VM) (uint64, error) {
-	//mlog.Log.Debugf("SyscallLogCUs")
-
 	execCtx := executionCtx(vm)
 	err := execCtx.ComputeMeter.Consume(cu.CUSyscallBaseCost)
 	if err != nil {
@@ -70,8 +84,11 @@ func SyscallLogCUsImpl(vm sbpf.VM) (uint64, error) {
 	}
 
 	if !execCtx.logsDiscarded() {
-		msg := fmt.Sprintf("Program consumption: %d units remaining", execCtx.ComputeMeter.Remaining())
-		execCtx.Log.Log(msg)
+		var buf [80]byte
+		b := append(buf[:0], "Program consumption: "...)
+		b = strconv.AppendUint(b, execCtx.ComputeMeter.Remaining(), 10)
+		b = append(b, " units remaining"...)
+		logCopyBytes(execCtx.Log, b)
 	}
 	return syscallSuccess(0)
 }
@@ -79,8 +96,6 @@ func SyscallLogCUsImpl(vm sbpf.VM) (uint64, error) {
 var SyscallLogCUs = sbpf.SyscallFunc0(SyscallLogCUsImpl)
 
 func SyscallLogPubkeyImpl(vm sbpf.VM, pubkeyAddr uint64) (uint64, error) {
-	//mlog.Log.Debugf("SyscallLogPubkey")
-
 	execCtx := executionCtx(vm)
 	err := execCtx.ComputeMeter.Consume(cu.CULogPubkeyUnits)
 	if err != nil {
@@ -93,23 +108,24 @@ func SyscallLogPubkeyImpl(vm sbpf.VM, pubkeyAddr uint64) (uint64, error) {
 	}
 
 	if !execCtx.logsDiscarded() {
-		execCtx.Log.Log("Program log: " + pubkey.String())
+		var buf [64]byte
+		b := append(buf[:0], "Program log: "...)
+		b = append(b, pubkey.String()...)
+		logCopyBytes(execCtx.Log, b)
 	}
 	return syscallSuccess(0)
 }
 
 var SyscallLogPubkey = sbpf.SyscallFunc1(SyscallLogPubkeyImpl)
 
-func SyscallLogDataImpl(vm sbpf.VM, addr uint64, len uint64) (uint64, error) {
-	//mlog.Log.Debugf("SyscallLogData")
-
+func SyscallLogDataImpl(vm sbpf.VM, addr uint64, countTotal uint64) (uint64, error) {
 	execCtx := executionCtx(vm)
 	err := execCtx.ComputeMeter.Consume(cu.CUSyscallBaseCost)
 	if err != nil {
 		return syscallCuErr()
 	}
 
-	size, err := safemath.CheckedMulU64(len, 16)
+	size, err := safemath.CheckedMulU64(countTotal, 16)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -119,7 +135,7 @@ func SyscallLogDataImpl(vm sbpf.VM, addr uint64, len uint64) (uint64, error) {
 		return syscallErr(err)
 	}
 
-	err = execCtx.ComputeMeter.Consume(safemath.SaturatingMulU64(len, cu.CUSyscallBaseCost))
+	err = execCtx.ComputeMeter.Consume(safemath.SaturatingMulU64(countTotal, cu.CUSyscallBaseCost))
 	if err != nil {
 		return syscallCuErr()
 	}
@@ -127,37 +143,38 @@ func SyscallLogDataImpl(vm sbpf.VM, addr uint64, len uint64) (uint64, error) {
 	// Every charge and translation below happens whether or not the line is
 	// kept; only its encoding is skipped.
 	discard := execCtx.logsDiscarded()
-	// Agave's stable log: "Program data: " and each field in base64, joined
-	// by single spaces.
-	var fields []string
-
-	var data []byte
-	reader := bytes.NewReader(mem)
-
-	for count := uint64(0); count < len; count++ {
-		var vec VectorDescrC
-		err = vec.Unmarshal(reader)
-		if err != nil {
-			return syscallErr(err)
+	var inlineFields [8][]byte
+	var fields [][]byte
+	if !discard {
+		if countTotal <= uint64(len(inlineFields)) {
+			fields = inlineFields[:0]
+		} else {
+			fields = make([][]byte, 0, countTotal)
 		}
+	}
 
-		err = execCtx.ComputeMeter.Consume(vec.Len)
+	for count := uint64(0); count < countTotal; count++ {
+		off := count * 16
+		vecAddr := binary.LittleEndian.Uint64(mem[off : off+8])
+		vecLen := binary.LittleEndian.Uint64(mem[off+8 : off+16])
+
+		err = execCtx.ComputeMeter.Consume(vecLen)
 		if err != nil {
 			return syscallCuErr()
 		}
 
-		data, err = vm.Translate(vec.Addr, vec.Len, false)
+		data, err := vm.Translate(vecAddr, vecLen, false)
 		if err != nil {
 			return syscallErr(err)
 		}
 		if discard {
 			continue
 		}
-		fields = append(fields, base64.StdEncoding.EncodeToString(data))
+		fields = append(fields, data)
 	}
 
 	if !discard {
-		execCtx.Log.Log("Program data: " + strings.Join(fields, " "))
+		logBase64Fields(execCtx.Log, "Program data: ", fields)
 	}
 
 	return syscallSuccess(0)

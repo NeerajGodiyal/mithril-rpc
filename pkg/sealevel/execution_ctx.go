@@ -65,6 +65,8 @@ type ExecutionCtx struct {
 	InnerInstructionsCaptureError error
 	boundedInnerInstructions      bool
 	innerInstructionBytes         int
+	innerSlab                     []byte
+	SharedInnerSlab               *LogSlab
 
 	serializedAccountMetadataStack [][]serializedAcctMetadata
 }
@@ -429,14 +431,14 @@ func (execCtx *ExecutionCtx) ExecuteInstruction() error {
 		programKey, keyErr = instrCtx.LastProgramKey(txCtx)
 		recordLogs = keyErr == nil && !isPrecompile(programKey) && programKey != a.Secp256r1PrecompileAddr
 		if recordLogs {
-			execCtx.Log.Log(fmt.Sprintf("Program %s invoke [%d]", programKey, execCtx.StackHeight()))
+			logOwned(execCtx.Log, formatProgramInvokeLog(programKey, execCtx.StackHeight()))
 		}
 	}
 	start = metrics.StartTiming(!execCtx.SkipTimingMetrics)
 	err = nativeProgramFn(execCtx)
 	if recordLogs {
 		if err == nil {
-			execCtx.Log.Log(fmt.Sprintf("Program %s success", programKey))
+			logOwned(execCtx.Log, formatProgramSuccessLog(programKey))
 		} else {
 			message := instructionErrorLogMessage(err)
 			// A fault of the VM itself is logged in the VM's words, though
@@ -444,7 +446,7 @@ func (execCtx *ExecutionCtx) ExecuteInstruction() error {
 			if execCtx.vmFailure != "" && errors.Is(err, InstrErrProgramFailedToComplete) {
 				message = execCtx.vmFailure
 			}
-			execCtx.Log.Log(fmt.Sprintf("Program %s failed: %s", programKey, message))
+			logProgramFailed(execCtx.Log, programKey, message)
 		}
 		execCtx.vmFailure = ""
 	}
