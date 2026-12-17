@@ -1,11 +1,33 @@
 package turbine
 
-import "github.com/gagliardetto/solana-go"
+import (
+	"sync"
+
+	"github.com/gagliardetto/solana-go"
+)
+
+var fecRecoveryScratchPool = sync.Pool{
+	New: func() any {
+		return &fecRecoveryScratch{}
+	},
+}
+
+func acquireFECRecoveryScratch() *fecRecoveryScratch {
+	return fecRecoveryScratchPool.Get().(*fecRecoveryScratch)
+}
+
+func releaseFECRecoveryScratch(s *fecRecoveryScratch) {
+	if s == nil {
+		return
+	}
+	s.release()
+	fecRecoveryScratchPool.Put(s)
+}
 
 // fecRecoveryScratch holds buffers that FEC recovery needs only for the
-// duration of one recoverFEC call. It belongs to a SlotAssembler and, like the
-// encoder cache next to it, is only touched while a.mu is held, so at most one
-// recovery uses it at a time.
+// duration of one off-lock recoverFEC call. Instances are acquired from and
+// returned to fecRecoveryScratchPool so concurrent FEC recoveries never share
+// scratch buffers.
 //
 // Nothing in here may be referenced after recoverFEC returns:
 //   - reconstructed shards are copied into a freshly allocated payload by
@@ -23,14 +45,6 @@ type fecRecoveryScratch struct {
 	byIndex     []*Shred
 	nodes       []solana.Hash
 	codePayload []byte
-}
-
-// recoveryScratch returns the area owned by this assembler under its lock.
-func (a *SlotAssembler) recoveryScratch() *fecRecoveryScratch {
-	if a.recovery == nil {
-		a.recovery = &fecRecoveryScratch{}
-	}
-	return a.recovery
 }
 
 // shardSlice returns n nil shard entries.

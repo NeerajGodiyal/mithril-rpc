@@ -168,10 +168,10 @@ func TestEntryFECDeficit(t *testing.T) {
 	require.Equal(t, -1, traceFECDeficit(s, 0))
 	addCodedSet(s, 0, 32, 32, seq(0, 19), 8)
 	require.Equal(t, 4, traceFECDeficit(s, 0))
-	s.fecSets[0].data[20] = &Shred{}
+	s.fecSets[0].setData(20, &Shred{})
 	require.Equal(t, 3, traceFECDeficit(s, 0))
 	for i := uint32(21); i < 32; i++ {
-		s.fecSets[0].data[i] = &Shred{}
+		s.fecSets[0].setData(i, &Shred{})
 	}
 	require.Zero(t, traceFECDeficit(s, 0), "enough shards is not a negative deficit")
 }

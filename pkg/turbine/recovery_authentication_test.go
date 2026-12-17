@@ -39,7 +39,7 @@ func resignRecoveryFixture(t *testing.T, packets [][]byte) {
 
 func recoveryFixtureState(t testing.TB, packets [][]byte, missing int) (*SlotAssembler, *slotState) {
 	t.Helper()
-	state := &slotState{slot: 10, shreds: make(map[uint32]*Shred), fecSets: make(map[uint32]*fecState), lastIndex: ^uint32(0)}
+	state := &slotState{slot: 10, fecSets: make(map[uint32]*fecState), lastIndex: ^uint32(0)}
 	// Exactly 32 received shreds: also force reconstruction of missing parity.
 	for i, p := range packets {
 		if i < missing || i >= 32+missing {
@@ -101,14 +101,14 @@ func TestRecoveredFECAuthentication(t *testing.T) {
 					if attack == "recovered_bytes" {
 						f := state.fecSets[0]
 						shards := make([][]byte, 64)
-						for i, s := range f.data {
+						f.forEachData(func(i uint32, s *Shred) {
 							shards[i], err = s.erasureShard()
 							require.NoError(t, err)
-						}
-						for i, s := range f.coding {
+						})
+						f.forEachCoding(func(i uint16, s *Shred) {
 							shards[32+int(i)], err = s.erasureShard()
 							require.NoError(t, err)
-						}
+						})
 						for _, s := range recovered {
 							shards[s.Index], err = s.erasureShard()
 							require.NoError(t, err)

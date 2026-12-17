@@ -39,7 +39,6 @@ func makeRecoverFECOneMissingFixture(tb testing.TB) recoverFECOneMissingFixture 
 		if fixture.state == nil {
 			fixture.state = &slotState{
 				slot:      shred.Slot,
-				shreds:    make(map[uint32]*Shred),
 				fecSets:   make(map[uint32]*fecState),
 				shredVer:  shred.Version,
 				lastIndex: ^uint32(0),

@@ -12,7 +12,6 @@ import (
 func newRepairSelectionSlot(slot uint64) *slotState {
 	return &slotState{
 		slot:    slot,
-		shreds:  make(map[uint32]*Shred),
 		fecSets: make(map[uint32]*fecState),
 	}
 }
@@ -23,18 +22,16 @@ func addCodedSet(s *slotState, start uint32, dataShreds, codingShreds uint16, da
 	fec := &fecState{
 		slot:        s.slot,
 		fecSetIndex: start,
-		data:        make(map[uint32]*Shred),
-		coding:      make(map[uint16]*Shred),
 		layout:      fecLayout{dataShreds: dataShreds, codingShreds: codingShreds, shardSize: 1},
 		haveLayout:  true,
 	}
 	for _, idx := range dataHeld {
 		sh := &Shred{Slot: s.slot, Type: ShredTypeData, Index: idx, FECSetIndex: start}
-		s.shreds[idx] = sh
-		fec.data[idx-start] = sh
+		s.shreds.set(idx, sh)
+		fec.setData(idx-start, sh)
 	}
 	for pos := 0; pos < codingHeld; pos++ {
-		fec.coding[uint16(pos)] = &Shred{Slot: s.slot, Type: ShredTypeCode, FECSetIndex: start, Position: uint16(pos)}
+		fec.setCoding(uint16(pos), &Shred{Slot: s.slot, Type: ShredTypeCode, FECSetIndex: start, Position: uint16(pos)})
 	}
 	s.fecSets[start] = fec
 }
@@ -43,7 +40,7 @@ func addCodedSet(s *slotState, start uint32, dataShreds, codingShreds uint16, da
 // for their sets) — the cold pre-join regime.
 func addUncodedData(s *slotState, indices ...uint32) {
 	for _, idx := range indices {
-		s.shreds[idx] = &Shred{Slot: s.slot, Type: ShredTypeData, Index: idx}
+		s.shreds.set(idx, &Shred{Slot: s.slot, Type: ShredTypeData, Index: idx})
 	}
 }
 
@@ -178,7 +175,7 @@ func TestRepairRequestsTieredHeadMonopoly(t *testing.T) {
 		s := newRepairSelectionSlot(slot)
 		s.haveLast = true
 		s.lastIndex = lastIndex
-		s.shreds[0] = &Shred{Slot: slot, Type: ShredTypeData}
+		s.shreds.set(0, &Shred{Slot: slot, Type: ShredTypeData})
 		a.slots[slot] = s
 	}
 	mkGappy(10, 20000) // head: 20000 missing, above the head cap

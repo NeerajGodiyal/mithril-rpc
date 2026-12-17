@@ -55,6 +55,9 @@ func (c *repairClient) followupHighestResponse(conn *net.UDPConn, a *SlotAssembl
 		window--
 	}
 	pol, acct := bulkPolicy(), c.accountingTimeout()
+	if c.liveTip.Load() {
+		pol = liveTipHeadPolicy(1)
+	}
 	sent := 0
 	for _, index := range req.MissingDataShreds {
 		if sent >= window {

@@ -19,7 +19,7 @@ func observeRepairForTest(c *repairClient, conn *net.UDPConn, packet []byte, fro
 	if highest {
 		a := NewSlotAssembler()
 		s := newRepairSelectionSlot(sh.Slot)
-		s.shreds[sh.Index] = sh
+		s.shreds.set(sh.Index, sh)
 		s.haveLast, s.lastIndex = sh.LastInSlot(), sh.Index
 		a.slots[sh.Slot] = s
 		c.followupHighestResponse(conn, a, sh.Slot)
@@ -41,11 +41,11 @@ func TestHighestRepairFollowupSelection(t *testing.T) {
 	require.Equal(t, []uint32{52, 53, 54, 55}, r.MissingDataShreds)
 	require.False(t, r.NeedHighestDataShred)
 	for i := uint32(52); i <= 63; i++ {
-		s.shreds[i] = &Shred{Index: i}
+		s.shreds.set(i, &Shred{Index: i})
 	}
 	_, ok = a.highestRepairFollowup(50)
 	require.False(t, ok)
-	delete(s.shreds, 55)
+	s.shreds.set(55, nil)
 	s.completing = true
 	_, ok = a.highestRepairFollowup(50)
 	require.False(t, ok)
@@ -63,7 +63,7 @@ func TestHighestRepairFollowupColdAndDiscovery(t *testing.T) {
 	a := NewSlotAssembler()
 	s := newRepairSelectionSlot(50)
 	a.slots[50] = s
-	s.shreds[600] = &Shred{Index: 600}
+	s.shreds.set(600, &Shred{Index: 600})
 	r, ok := a.highestRepairFollowup(50)
 	require.True(t, ok)
 	require.Len(t, r.MissingDataShreds, 256)
@@ -72,9 +72,9 @@ func TestHighestRepairFollowupColdAndDiscovery(t *testing.T) {
 	require.Equal(t, uint32(601), r.HighestDataShredIndex)
 	// Possession holes only, even without a coding layout.
 	for i := uint32(0); i < 600; i++ {
-		s.shreds[i] = &Shred{Index: i}
+		s.shreds.set(i, &Shred{Index: i})
 	}
-	delete(s.shreds, 299)
+	s.shreds.set(299, nil)
 	r, ok = a.highestRepairFollowup(50)
 	require.True(t, ok)
 	require.Equal(t, []uint32{299}, r.MissingDataShreds)

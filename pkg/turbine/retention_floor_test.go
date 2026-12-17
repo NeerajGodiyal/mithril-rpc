@@ -38,7 +38,7 @@ func TestRetentionFloorProtectsStateFromPruning(t *testing.T) {
 	a.SetRetentionFloor(floor)
 
 	// Partial state at the floor, plus completed marker + block-id hint just above.
-	a.slots[floor] = &slotState{slot: floor, shreds: map[uint32]*Shred{0: {}}, fecSets: map[uint32]*fecState{}}
+	a.slots[floor] = &slotState{slot: floor, shreds: newShredStoreFromMap(map[uint32]*Shred{0: {}}), fecSets: map[uint32]*fecState{}}
 	a.completedSlots[floor+1] = struct{}{}
 
 	// Live edge races far ahead; prune must keep everything >= floor.
@@ -83,7 +83,7 @@ func TestRetentionFloorProtectsRepairHeadAtIncompleteSlotCap(t *testing.T) {
 	for slot := floor; slot < floor+maxRetainedIncompleteSlotCap+64; slot++ {
 		a.slots[slot] = &slotState{
 			slot:    slot,
-			shreds:  map[uint32]*Shred{0: {}},
+			shreds:  newShredStoreFromMap(map[uint32]*Shred{0: {}}),
 			fecSets: make(map[uint32]*fecState),
 		}
 	}

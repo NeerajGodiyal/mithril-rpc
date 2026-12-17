@@ -481,10 +481,25 @@ func (s *Shred) VerifySignature(leader solana.PublicKey) error {
 }
 
 func merkleHashLeaf(data []byte) solana.Hash {
+	const prefixLen = len(merkleHashPrefixLeaf)
+	if len(data) <= packetDataSize {
+		var buf [prefixLen + packetDataSize]byte
+		copy(buf[:prefixLen], merkleHashPrefixLeaf)
+		copy(buf[prefixLen:], data)
+		return sha256.Sum256(buf[:prefixLen+len(data)])
+	}
 	return hashv([][]byte{[]byte(merkleHashPrefixLeaf), data})
 }
 
 func merkleHashNode(left []byte, right []byte) solana.Hash {
+	const prefixLen = len(merkleHashPrefixNode)
+	if len(left) == merkleProofEntrySize && len(right) == merkleProofEntrySize {
+		var buf [prefixLen + 2*merkleProofEntrySize]byte
+		copy(buf[:prefixLen], merkleHashPrefixNode)
+		copy(buf[prefixLen:prefixLen+merkleProofEntrySize], left)
+		copy(buf[prefixLen+merkleProofEntrySize:], right)
+		return sha256.Sum256(buf[:])
+	}
 	return hashv([][]byte{[]byte(merkleHashPrefixNode), left, right})
 }
 

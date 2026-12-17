@@ -70,6 +70,7 @@ type BlockSourceOpts struct {
 	// again at the consensus boundary before observing or executing the block.
 	AlpenglowCandidateValidator func(*b.Block) error
 	AlpenglowFirstShredSink     func(slot uint64)
+	SlotCompletedSink           func(slot, parent uint64)
 	// Cert-driven repair feed: certified-but-unobserved blocks the repair loop
 	// steers turbine toward, and the skip oracle that cancels shred state for
 	// certificate-skipped slots.
@@ -521,6 +522,7 @@ type BlockSource struct {
 	alpenglowCandidateValidator func(*b.Block) error
 	alpenglowInvalidBlockSink   func(alpenglow.BlockID, string) error
 	alpenglowFirstShredSink     func(slot uint64)
+	slotCompletedSink           func(slot, parent uint64)
 	alpenglowWantedBlocksFn     func(afterSlot uint64, max int) []alpenglow.WantedBlock
 	alpenglowSkipCertifiedFn    func(slot uint64) bool
 	alpenglowFooterCertSink     func(raw []byte)
@@ -828,6 +830,7 @@ func NewBlockSource(opts *BlockSourceOpts) *BlockSource {
 		alpenglowCandidateValidator:    opts.AlpenglowCandidateValidator,
 		alpenglowInvalidBlockSink:      opts.AlpenglowInvalidBlockSink,
 		alpenglowFirstShredSink:        opts.AlpenglowFirstShredSink,
+		slotCompletedSink:              opts.SlotCompletedSink,
 		alpenglowFooterCertSink:        opts.AlpenglowFooterCertSink,
 		alpenglowWantedBlocksFn:        opts.AlpenglowWantedBlocks,
 		alpenglowSkipCertifiedFn:       opts.AlpenglowSkipCertified,

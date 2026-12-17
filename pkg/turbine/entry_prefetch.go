@@ -3,6 +3,7 @@ package turbine
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ type prefetchedShredBatch struct {
 	view             *StreamBatch
 	readyAt          time.Time // set before ready closes
 	start, end       uint32
+	parentSlot       uint64
 	raw              []byte
 	entries          []Entry
 	transactions     []*solana.Transaction // immutable pointer view, built once before ready closes
@@ -50,15 +52,17 @@ type prefetchedShredBatch struct {
 }
 
 type slotEntryPrefetch struct {
-	pool             *entryPrefetchPool
-	ctx              context.Context
-	cancel           context.CancelFunc
-	batches          map[uint32]*prefetchedShredBatch
-	next             int
-	queued, released bool
-	queueDone        chan struct{} // closed after the queued/running token retires
-	bytes            int
-	budgetBlocked    bool
+	pool          *entryPrefetchPool
+	ctx           context.Context
+	cancel        context.CancelFunc
+	batches       map[uint32]*prefetchedShredBatch
+	next          int
+	queued        int // pending tokens in p.jobs not yet popped by a worker
+	running       int // workers actively decoding a claimed batch for this slot
+	released      bool
+	queueDone     chan struct{} // created on 0->1 (queued+running), closed on 1->0
+	bytes         int
+	budgetBlocked bool
 }
 
 // All scheduling and accounting use assembler.mu. The packet reader only
@@ -70,6 +74,7 @@ type entryPrefetchPool struct {
 	cancel           context.CancelFunc
 	verifier         *transactionVerifier
 	jobs             chan *slotState
+	maxPerSlot       int
 	workers, cleanup sync.WaitGroup
 	slots, bytes     int
 	active           map[*slotState]struct{} // at most entryPrefetchSlots admitted generations
@@ -79,12 +84,20 @@ type entryPrefetchPool struct {
 
 func newEntryPrefetchPool(ctx context.Context, a *SlotAssembler, verifier *transactionVerifier) *entryPrefetchPool {
 	ctx, cancel := context.WithCancel(ctx)
-	p := &entryPrefetchPool{a: a, ctx: ctx, cancel: cancel, verifier: verifier, jobs: make(chan *slotState, entryPrefetchSlots)}
+	workers := max(2, min(4, runtime.GOMAXPROCS(0)/2))
+	p := &entryPrefetchPool{
+		a:          a,
+		ctx:        ctx,
+		cancel:     cancel,
+		verifier:   verifier,
+		jobs:       make(chan *slotState, entryPrefetchSlots*workers),
+		maxPerSlot: workers,
+	}
 	a.mu.Lock()
 	a.entryPrefetch = p
 	a.mu.Unlock()
-	p.workers.Add(2)
-	for i := 0; i < 2; i++ {
+	p.workers.Add(workers)
+	for i := 0; i < workers; i++ {
 		go p.run()
 	}
 	return p
@@ -95,11 +108,11 @@ func (a *SlotAssembler) prefetchEntriesLocked(s *slotState) {
 	if p == nil || p.closed || p.ctx.Err() != nil || s.streamCancelReason != "" {
 		return
 	}
-	if s.batchIndex == nil && len(s.shreds) != 0 {
+	if s.batchIndex == nil && s.shreds.len() != 0 {
 		s.batchIndex = newEntryBatchIndex()
-		for _, sh := range s.shreds {
+		s.shreds.forEach(func(_ uint32, sh *Shred) {
 			s.discoverEntryBatch(sh)
-		}
+		})
 	}
 	if s.prefetch == nil && len(s.completeBatches) > 0 && p.slots < entryPrefetchSlots {
 		ctx, cancel := context.WithCancel(withEntryPipelineTrace(p.ctx, s.pipelineTrace))
@@ -115,14 +128,30 @@ func (a *SlotAssembler) prefetchEntriesLocked(s *slotState) {
 
 func (p *entryPrefetchPool) enqueueLocked(s *slotState) {
 	f := s.prefetch
-	if f == nil || f.pool != p || f.queued || f.released || s.completing || p.closed || f.next >= len(s.completeBatches) {
+	if f == nil || f.pool != p || f.released || s.completing || p.closed {
 		return
 	}
-	select {
-	case p.jobs <- s:
-		f.queued = true
-		f.queueDone = make(chan struct{})
-	default:
+	limit := p.maxPerSlot
+	if limit <= 0 {
+		limit = 1
+	}
+	for f.queued+f.running < limit && f.next+f.queued < len(s.completeBatches) {
+		select {
+		case p.jobs <- s:
+			if f.queued+f.running == 0 {
+				f.queueDone = make(chan struct{})
+			}
+			f.queued++
+		default:
+			return
+		}
+	}
+}
+
+func (f *slotEntryPrefetch) finishTokenLocked() {
+	if f.queued+f.running == 0 && f.queueDone != nil {
+		close(f.queueDone)
+		f.queueDone = nil
 	}
 }
 
@@ -131,9 +160,9 @@ func (p *entryPrefetchPool) run() {
 	for s := range p.jobs {
 		p.a.mu.Lock()
 		f := s.prefetch
+		f.queued--
 		if p.closed || f.released || f.ctx.Err() != nil || p.a.slots[s.slot] != s || s.completing {
-			f.queued = false
-			close(f.queueDone)
+			f.finishTokenLocked()
 			p.a.mu.Unlock()
 			continue
 		}
@@ -147,7 +176,7 @@ func (p *entryPrefetchPool) run() {
 			r := s.completeBatches[f.next]
 			size := 0
 			for i := r.start; i <= r.end; i++ {
-				size += len(s.shreds[i].Data)
+				size += len(s.shreds.get(i).Data)
 				if size > entryPrefetchBatchBytes {
 					break
 				}
@@ -171,16 +200,16 @@ func (p *entryPrefetchPool) run() {
 			f.batches[r.start] = batch
 			shreds = make([]*Shred, 0, r.end-r.start+1)
 			for i := r.start; i <= r.end; i++ {
-				shreds = append(shreds, s.shreds[i])
+				shreds = append(shreds, s.shreds.get(i))
 			}
 			break
 		}
 		if batch == nil {
-			f.queued = false
-			close(f.queueDone)
+			f.finishTokenLocked()
 			p.a.mu.Unlock()
 			continue
 		}
+		f.running++
 		p.a.mu.Unlock()
 
 		if s.pipelineTrace != nil {
@@ -193,6 +222,7 @@ func (p *entryPrefetchPool) run() {
 		decoded := decodeClosedShredBatch(raw, batch.start, batch.end)
 		ready := batch.ready
 		batch.raw, batch.entries = decoded.raw, decoded.entries
+		batch.parentSlot = parentSlot
 		batch.parent, batch.footer, batch.marker = decoded.parent, decoded.footer, decoded.marker
 		batch.parseDuration, batch.err = decoded.parseDuration, decoded.err
 		if batch.err == nil && batch.footer != nil {
@@ -228,12 +258,12 @@ func (p *entryPrefetchPool) run() {
 		batch.readyAt = time.Now()
 		close(ready)
 		p.a.mu.Lock()
-		f.queued = false
-		close(f.queueDone)
+		f.running--
 		if !f.released && p.a.slots[s.slot] == s {
 			p.a.publishStreamBatchReadyLocked(s, batch)
 		}
 		p.enqueueLocked(s)
+		f.finishTokenLocked()
 		p.a.mu.Unlock()
 	}
 }
@@ -286,8 +316,16 @@ func (a *SlotAssembler) releasePrefetchLocked(s *slotState) {
 		p.slots--
 		p.bytes -= f.bytes
 		delete(p.active, s)
+		var recycledIdx *entryBatchIndex
+		if p.a.slots[s.slot] != s && s.batchIndex != nil {
+			recycledIdx = s.batchIndex
+			s.batchIndex = nil
+		}
 		p.retryBudgetBlockedLocked()
 		p.a.mu.Unlock()
+		if recycledIdx != nil {
+			releaseEntryBatchIndex(recycledIdx)
+		}
 	}()
 }
 

@@ -1,9 +1,11 @@
 package turbine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -55,8 +57,6 @@ type SlotAssembler struct {
 	priorityRepairSlots map[uint64]struct{}
 	priorityRepairOrder []uint64
 	encoders            map[fecLayout]reedsolomon.Encoder
-	// recovery is per-call FEC recovery scratch, guarded by mu.
-	recovery *fecRecoveryScratch
 
 	// Scans for missing shreds, and the time they held mu: in all, and the
 	// longest since it was last read.
@@ -101,6 +101,18 @@ type SlotAssembler struct {
 	streamRepairInvalidChild *slotState
 	streamRepairUntil        time.Time
 	streamRepairWake         chan<- struct{}
+	repairScratch            repairScanScratch
+}
+
+// repairScanScratch holds reusable per-assembler buffers guarded by SlotAssembler.mu
+// so repairRequestsTiered runs with near-zero allocations at 40 Hz on live tip.
+type repairScanScratch struct {
+	spans     []codedSpan
+	missBuf   []uint32
+	uncovered []uint32
+	order     []int
+	ordered   []uint64
+	seen      map[uint64]struct{}
 }
 
 type SlotRepairRequest struct {
@@ -119,11 +131,127 @@ type PartialShredObservation struct {
 	FirstNanos     int64 // wall clock (unix nanos) of the first accepted shred
 }
 
+const (
+	shredPageShift = 8
+	shredPageSize  = 1 << shredPageShift // 256 pointers = 2 KiB per page
+	shredPageMask  = shredPageSize - 1
+)
+
+type shredPage [shredPageSize]*Shred
+
+// shredStore stores a slot's data shreds in a 2-level paged array (256 pointers
+// per page) with O(1) direct indexing, zero hash-map rehashing under
+// SlotAssembler.mu, and naturally sorted page-order iteration.
+type shredStore struct {
+	pages []*shredPage
+	extra map[uint32]*Shred // rare fallback for out-of-range synthetic test indices
+	count int
+}
+
+func newShredStoreFromMap(m map[uint32]*Shred) shredStore {
+	var st shredStore
+	for idx, sh := range m {
+		st.set(idx, sh)
+	}
+	return st
+}
+
+func (st *shredStore) len() int { return st.count }
+
+func (st *shredStore) get(idx uint32) *Shred {
+	if idx < maxDataShredsPerSlot {
+		p := idx >> shredPageShift
+		if p < uint32(len(st.pages)) {
+			if pg := st.pages[p]; pg != nil {
+				return pg[idx&shredPageMask]
+			}
+		}
+		return nil
+	}
+	if st.extra == nil {
+		return nil
+	}
+	return st.extra[idx]
+}
+
+func (st *shredStore) set(idx uint32, sh *Shred) {
+	if idx < maxDataShredsPerSlot {
+		p := int(idx >> shredPageShift)
+		if sh == nil {
+			if p < len(st.pages) && st.pages[p] != nil && st.pages[p][idx&shredPageMask] != nil {
+				st.pages[p][idx&shredPageMask] = nil
+				st.count--
+			}
+			return
+		}
+		if p >= len(st.pages) {
+			newCap := len(st.pages) * 2
+			if newCap < 8 {
+				newCap = 8
+			}
+			if newCap <= p {
+				newCap = p + 1
+			}
+			maxPages := int(maxDataShredsPerSlot >> shredPageShift)
+			if newCap > maxPages {
+				newCap = maxPages
+			}
+			grown := make([]*shredPage, p+1, newCap)
+			copy(grown, st.pages)
+			st.pages = grown
+		}
+		pg := st.pages[p]
+		if pg == nil {
+			pg = new(shredPage)
+			st.pages[p] = pg
+		}
+		off := idx & shredPageMask
+		if pg[off] == nil {
+			st.count++
+		}
+		pg[off] = sh
+		return
+	}
+	if sh == nil {
+		if _, ok := st.extra[idx]; ok {
+			delete(st.extra, idx)
+			st.count--
+		}
+		return
+	}
+	if st.extra == nil {
+		st.extra = make(map[uint32]*Shred)
+	}
+	if _, ok := st.extra[idx]; !ok {
+		st.count++
+	}
+	st.extra[idx] = sh
+}
+
+func (st *shredStore) forEach(fn func(idx uint32, sh *Shred)) {
+	for p, pg := range st.pages {
+		if pg == nil {
+			continue
+		}
+		base := uint32(p) << shredPageShift
+		for off, sh := range pg {
+			if sh != nil {
+				fn(base+uint32(off), sh)
+			}
+		}
+	}
+	for idx, sh := range st.extra {
+		if sh != nil {
+			fn(idx, sh)
+		}
+	}
+}
+
 type slotState struct {
 	pipelineTrace *entryPipelineTrace
 	slot          uint64
 	parentSlot    uint64
-	shreds        map[uint32]*Shred
+	shreds        shredStore
 	fecSets       map[uint32]*fecState
 	lastIndex     uint32
 	haveLast      bool
@@ -147,11 +275,17 @@ type slotState struct {
 	// repairFrom is below every missing data index: the scan starts there.
 	repairFrom uint32
 	// maxData is the highest data index held, when maxDataOf counts s.shreds.
-	maxData         uint32
-	maxDataOf       int
-	batchIndex      *entryBatchIndex
-	completeBatches []shredBatchRange
-	prefetch        *slotEntryPrefetch
+	maxData   uint32
+	maxDataOf int
+	// dataCountWithinLast tracks how many distinct indices in [0, lastIndex]
+	// are held when haveLast is true and dataCountOf == len(s.shreds), making
+	// state.complete() O(1) instead of an O(lastIndex) map scan per shred.
+	dataCountWithinLast uint32
+	dataCountOf         int
+	dataCountLast       uint32
+	batchIndex          *entryBatchIndex
+	completeBatches     []shredBatchRange
+	prefetch            *slotEntryPrefetch
 	// Assembly failures for this slot (mixed variants/signatures, FEC layout
 	// conflicts, ...). A slot frozen below completion while repair responses
 	// flow is usually poisoned state — the latest error names the poison.
@@ -203,11 +337,20 @@ type fecLayout struct {
 	shardSize    int
 }
 
+// fecInlineCap covers standard Solana FEC sets (32+32, 32+36, up to 68 shards)
+// with zero per-FEC-set Go map allocations and O(1) array lookups under
+// SlotAssembler.mu. Indices >= fecInlineCap spill lazily to extra maps.
+const fecInlineCap = 68
+
 type fecState struct {
 	slot        uint64
 	fecSetIndex uint32
-	data        map[uint32]*Shred
-	coding      map[uint16]*Shred
+	dataArr     [fecInlineCap]*Shred
+	codingArr   [fecInlineCap]*Shred
+	dataCount   int
+	codingCount int
+	dataExtra   map[uint32]*Shred
+	codingExtra map[uint16]*Shred
 	layout      fecLayout
 	haveLayout  bool
 	signature   [64]byte
@@ -217,6 +360,122 @@ type fecState struct {
 	rootCache   *authenticatedFECRoot
 	// lastTurbineAt is when the set last took a shred that repair did not send.
 	lastTurbineAt time.Time
+	// recovering guards against launching duplicate off-lock RS jobs on the same FEC set;
+	// recoveryDirty notes that another shred arrived while recovering so the owner retries.
+	recovering    bool
+	recoveryDirty bool
+}
+
+func (f *fecState) getData(rel uint32) *Shred {
+	if rel < fecInlineCap {
+		return f.dataArr[rel]
+	}
+	if f.dataExtra == nil {
+		return nil
+	}
+	return f.dataExtra[rel]
+}
+
+func (f *fecState) setData(rel uint32, s *Shred) {
+	if rel < fecInlineCap {
+		prev := f.dataArr[rel]
+		f.dataArr[rel] = s
+		if prev == nil && s != nil {
+			f.dataCount++
+		} else if prev != nil && s == nil {
+			f.dataCount--
+		}
+		return
+	}
+	if s == nil {
+		if f.dataExtra != nil {
+			if prev, ok := f.dataExtra[rel]; ok {
+				if prev != nil {
+					f.dataCount--
+				}
+				delete(f.dataExtra, rel)
+			}
+		}
+		return
+	}
+	if f.dataExtra == nil {
+		f.dataExtra = make(map[uint32]*Shred, 4)
+	}
+	if f.dataExtra[rel] == nil {
+		f.dataCount++
+	}
+	f.dataExtra[rel] = s
+}
+
+func (f *fecState) numData() int { return f.dataCount }
+
+func (f *fecState) getCoding(pos uint16) *Shred {
+	if pos < fecInlineCap {
+		return f.codingArr[pos]
+	}
+	if f.codingExtra == nil {
+		return nil
+	}
+	return f.codingExtra[pos]
+}
+
+func (f *fecState) setCoding(pos uint16, s *Shred) {
+	if pos < fecInlineCap {
+		prev := f.codingArr[pos]
+		f.codingArr[pos] = s
+		if prev == nil && s != nil {
+			f.codingCount++
+		} else if prev != nil && s == nil {
+			f.codingCount--
+		}
+		return
+	}
+	if s == nil {
+		if f.codingExtra != nil {
+			if prev, ok := f.codingExtra[pos]; ok {
+				if prev != nil {
+					f.codingCount--
+				}
+				delete(f.codingExtra, pos)
+			}
+		}
+		return
+	}
+	if f.codingExtra == nil {
+		f.codingExtra = make(map[uint16]*Shred, 4)
+	}
+	if f.codingExtra[pos] == nil {
+		f.codingCount++
+	}
+	f.codingExtra[pos] = s
+}
+
+func (f *fecState) numCoding() int { return f.codingCount }
+
+func (f *fecState) forEachData(fn func(idx uint32, s *Shred)) {
+	for i := uint32(0); i < fecInlineCap; i++ {
+		if s := f.dataArr[i]; s != nil {
+			fn(i, s)
+		}
+	}
+	for idx, s := range f.dataExtra {
+		if s != nil {
+			fn(idx, s)
+		}
+	}
+}
+
+func (f *fecState) forEachCoding(fn func(pos uint16, s *Shred)) {
+	for i := uint16(0); i < fecInlineCap; i++ {
+		if s := f.codingArr[i]; s != nil {
+			fn(i, s)
+		}
+	}
+	for pos, s := range f.codingExtra {
+		if s != nil {
+			fn(pos, s)
+		}
+	}
 }
 
 func NewSlotAssembler() *SlotAssembler {
@@ -238,12 +497,12 @@ func NewSlotAssembler() *SlotAssembler {
 // before its state is dropped (reset or pruned), so skip reporting can still
 // say what the leader managed to send.
 func (a *SlotAssembler) recordPartialObsLocked(state *slotState) {
-	if state == nil || len(state.shreds) == 0 {
+	if state == nil || state.shreds.len() == 0 {
 		return
 	}
 	a.retentionDirty = true
 	a.partialShredObs[state.slot] = PartialShredObservation{
-		DataShreds:     len(state.shreds),
+		DataShreds:     state.shreds.len(),
 		RepairedShreds: state.repairedShreds,
 		FirstNanos:     state.firstShredAt.UnixNano(),
 	}
@@ -255,9 +514,9 @@ func (a *SlotAssembler) recordPartialObsLocked(state *slotState) {
 func (a *SlotAssembler) ShredObservation(slot uint64) (PartialShredObservation, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if state := a.slots[slot]; state != nil && len(state.shreds) > 0 {
+	if state := a.slots[slot]; state != nil && state.shreds.len() > 0 {
 		return PartialShredObservation{
-			DataShreds:     len(state.shreds),
+			DataShreds:     state.shreds.len(),
 			RepairedShreds: state.repairedShreds,
 			FirstNanos:     state.firstShredAt.UnixNano(),
 		}, true
@@ -390,10 +649,45 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 		}
 	}
 
-	recovered, err := a.recoverFEC(state, shred.FECSetIndex)
-	if err != nil {
-		state.noteError(err)
-		return nil, err
+	var recovered []*Shred
+	for {
+		job, fec, prepErr := a.prepareFECRecoveryLocked(state, shred.FECSetIndex)
+		if prepErr != nil {
+			state.noteError(prepErr)
+			return nil, prepErr
+		}
+		if job == nil {
+			break
+		}
+		fec.recovering = true
+		fec.recoveryDirty = false
+		var batch []*Shred
+		var recErr error
+		func() {
+			a.mu.Unlock()
+			defer func() {
+				a.mu.Lock()
+				fec.recovering = false
+			}()
+			batch, recErr = executeFECRecoveryJob(job)
+		}()
+		if a.slots[shred.Slot] != state || state.completing {
+			return nil, nil
+		}
+		if recErr != nil {
+			if fec.recoveryDirty {
+				continue
+			}
+			state.noteError(recErr)
+			return nil, recErr
+		}
+		if len(batch) > 0 {
+			recovered = append(recovered, batch...)
+			break
+		}
+		if !fec.recoveryDirty {
+			break
+		}
 	}
 	for _, recoveredShred := range recovered {
 		err := state.addDataShred(recoveredShred)
@@ -661,6 +955,19 @@ func (a *SlotAssembler) ShredEdges() (latestShredSlot, highestFullSlot uint64) {
 	return a.maxObservedSlot, a.highestFullSlot
 }
 
+// HasIncompletePreviousSlot reports whether slot-1 has started receiving
+// shreds and is still missing shreds (most critically its tail shred) so a
+// new slot's first shred can wake repair immediately without waiting for the scan ticker.
+func (a *SlotAssembler) HasIncompletePreviousSlot(slot uint64) bool {
+	if a == nil || slot == 0 {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	prev, ok := a.slots[slot-1]
+	return ok && prev != nil && !prev.completing && prev.shreds.len() > 0 && !prev.complete()
+}
+
 func (a *SlotAssembler) SetKnownAlpenglowBlockID(slot uint64, blockID solana.Hash) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -767,7 +1074,6 @@ func (a *SlotAssembler) slotState(slot uint64, version uint16) *slotState {
 	}
 	state = &slotState{
 		slot:      slot,
-		shreds:    make(map[uint32]*Shred),
 		fecSets:   make(map[uint32]*fecState),
 		shredVer:  version,
 		lastIndex: ^uint32(0),
@@ -983,7 +1289,7 @@ func (a *SlotAssembler) prunePriorityRepairSlotsLocked() {
 }
 
 func (s *slotState) addDataShred(shred *Shred) error {
-	if _, exists := s.shreds[shred.Index]; exists {
+	if s.shreds.get(shred.Index) != nil {
 		return ErrDuplicateShred
 	}
 	if shred.Index >= maxDataShredsPerSlot {
@@ -1001,14 +1307,41 @@ func (s *slotState) addDataShred(shred *Shred) error {
 	if err := s.addDataToFEC(shred); err != nil {
 		return err
 	}
-	if s.maxDataOf == len(s.shreds) {
+	if s.maxDataOf == s.shreds.len() {
 		s.maxData = max(s.maxData, shred.Index)
 		s.maxDataOf++
 	}
-	s.shreds[shred.Index] = shred
+	s.shreds.set(shred.Index, shred)
+	nShreds := s.shreds.len()
 	if shred.LastInSlot() {
+		changedLast := !s.haveLast || s.lastIndex != shred.Index
 		s.haveLast = true
 		s.lastIndex = shred.Index
+		if changedLast {
+			if s.maxDataOf == nShreds && s.maxData <= s.lastIndex {
+				s.dataCountWithinLast = uint32(nShreds)
+			} else {
+				var count uint32
+				s.shreds.forEach(func(idx uint32, _ *Shred) {
+					if idx <= s.lastIndex {
+						count++
+					}
+				})
+				s.dataCountWithinLast = count
+			}
+			s.dataCountOf = nShreds
+			s.dataCountLast = s.lastIndex
+		} else if s.dataCountOf == nShreds-1 && s.dataCountLast == s.lastIndex {
+			if shred.Index <= s.lastIndex {
+				s.dataCountWithinLast++
+			}
+			s.dataCountOf = nShreds
+		}
+	} else if s.haveLast && s.dataCountOf == nShreds-1 && s.dataCountLast == s.lastIndex {
+		if shred.Index <= s.lastIndex {
+			s.dataCountWithinLast++
+		}
+		s.dataCountOf = nShreds
 	}
 	return nil
 }
@@ -1024,23 +1357,27 @@ func (s *slotState) repairRequestWithPrefix(maxMissing int, prefix bool) (SlotRe
 // repairRequestAt leaves out FEC sets Turbine is still filling at liveNow; the
 // zero time leaves out none.
 func (s *slotState) repairRequestAt(maxMissing int, prefix bool, liveNow time.Time) (SlotRepairRequest, bool) {
+	return s.repairRequestAtWithScratch(maxMissing, prefix, liveNow, nil)
+}
+
+func (s *slotState) repairRequestAtWithScratch(maxMissing int, prefix bool, liveNow time.Time, sc *repairScanScratch) (SlotRepairRequest, bool) {
 	req := SlotRepairRequest{Slot: s.slot}
 
-	if s.maxDataOf != len(s.shreds) {
+	if s.maxDataOf != s.shreds.len() {
 		s.maxData = 0
-		for index := range s.shreds {
+		s.shreds.forEach(func(index uint32, _ *Shred) {
 			s.maxData = max(s.maxData, index)
-		}
-		s.maxDataOf = len(s.shreds)
+		})
+		s.maxDataOf = s.shreds.len()
 	}
-	maxObserved, haveData := s.maxData, len(s.shreds) > 0
+	maxObserved, haveData := s.maxData, s.shreds.len() > 0
 
 	req.NeedHighestDataShred = !s.haveLast
 	if haveData && maxObserved < maxDataShredsPerSlot-1 {
 		req.HighestDataShredIndex = maxObserved + 1
 	}
 
-	req.MissingDataShreds = s.missingDataForRepairAt(maxObserved, maxMissing, prefix, liveNow)
+	req.MissingDataShreds = s.missingDataForRepairAtWithScratch(maxObserved, maxMissing, prefix, liveNow, sc)
 
 	if len(req.MissingDataShreds) == 0 && !req.NeedHighestDataShred {
 		return SlotRepairRequest{}, false
@@ -1050,12 +1387,17 @@ func (s *slotState) repairRequestAt(maxMissing int, prefix bool, liveNow time.Ti
 
 // codedSpan is one FEC set with a KNOWN layout (at least one verified coding
 // shred held): its data-index span, how many more shreds it needs before
-// Reed-Solomon recovery fires, and which of its data indices are missing.
+// Reed-Solomon recovery fires, and the contiguous [missStart, missEnd) slice
+// of its missing indices inside repairScanScratch.missBuf.
 type codedSpan struct {
-	start, end uint32 // data index span [start, end)
-	deficit    int    // shreds still needed to cross the recovery threshold
-	filling    bool   // Turbine delivered a shred within the grace
-	missing    []uint32
+	start, end         uint32 // data index span [start, end)
+	deficit            int    // shreds still needed to cross the recovery threshold
+	missStart, missEnd int    // [missStart, missEnd) in missBuf
+	filling            bool   // Turbine delivered a shred within the grace
+}
+
+func (span codedSpan) missLen() int {
+	return span.missEnd - span.missStart
 }
 
 // requestsToUnlock is how many repair round trips fill the whole span: the
@@ -1063,10 +1405,11 @@ type codedSpan struct {
 // the set already held enough to recover and errored anyway — direct fetch
 // is the bypass around poisoned coding state.
 func (span codedSpan) requestsToUnlock() int {
-	if span.deficit > 0 && span.deficit <= len(span.missing) {
+	n := span.missLen()
+	if span.deficit > 0 && span.deficit <= n {
 		return span.deficit
 	}
-	return len(span.missing)
+	return n
 }
 
 // missingDataForRepair selects WHICH missing data indices are worth a repair
@@ -1112,7 +1455,22 @@ func (fec *fecState) fillingAt(liveNow time.Time) bool {
 }
 
 func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, prefix bool, liveNow time.Time) []uint32 {
-	spans := make([]codedSpan, 0, len(s.fecSets))
+	return s.missingDataForRepairAtWithScratch(maxObserved, maxMissing, prefix, liveNow, nil)
+}
+
+func (s *slotState) missingDataForRepairAtWithScratch(maxObserved uint32, maxMissing int, prefix bool, liveNow time.Time, sc *repairScanScratch) []uint32 {
+	var spans []codedSpan
+	var missBuf []uint32
+	var uncovered []uint32
+	var order []int
+	if sc != nil {
+		spans = sc.spans[:0]
+		missBuf = sc.missBuf[:0]
+		uncovered = sc.uncovered[:0]
+		order = sc.order[:0]
+	} else {
+		spans = make([]codedSpan, 0, len(s.fecSets))
+	}
 	for _, fec := range s.fecSets {
 		if !fec.haveLayout || fec.layout.dataShreds == 0 {
 			continue
@@ -1120,11 +1478,11 @@ func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, p
 		spans = append(spans, codedSpan{
 			start:   fec.fecSetIndex,
 			end:     fec.fecSetIndex + uint32(fec.layout.dataShreds),
-			deficit: int(fec.layout.dataShreds) - len(fec.data) - len(fec.coding),
+			deficit: int(fec.layout.dataShreds) - fec.numData() - fec.numCoding(),
 			filling: fec.fillingAt(liveNow),
 		})
 	}
-	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	slices.SortFunc(spans, func(a, b codedSpan) int { return cmp.Compare(a.start, b.start) })
 
 	missingThrough := maxObserved
 	if s.haveLast {
@@ -1140,39 +1498,94 @@ func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, p
 		missingThrough = maxDataShredsPerSlot - 1
 	}
 
-	var uncovered []uint32
-	spanIdx := 0
-	for s.repairFrom < maxDataShredsPerSlot && s.shreds[s.repairFrom] != nil {
-		s.repairFrom++
-	}
-	for index := s.repairFrom; index <= missingThrough; index++ {
-		if s.shreds[index] == nil {
-			for spanIdx < len(spans) && spans[spanIdx].end <= index {
-				spanIdx++
-			}
-			if spanIdx < len(spans) && spans[spanIdx].start <= index {
-				spans[spanIdx].missing = append(spans[spanIdx].missing, index)
-			} else {
-				uncovered = append(uncovered, index)
-			}
+	pages := s.shreds.pages
+	nPages := uint32(len(pages))
+	// Advance repairFrom page-wise past contiguous held prefix.
+	for s.repairFrom < maxDataShredsPerSlot {
+		p := s.repairFrom >> shredPageShift
+		if p >= nPages {
+			break
 		}
-		if index == maxDataShredsPerSlot-1 {
+		pg := pages[p]
+		if pg == nil {
+			break
+		}
+		off := s.repairFrom & shredPageMask
+		for off < shredPageSize && s.repairFrom < maxDataShredsPerSlot && pg[off] != nil {
+			off++
+			s.repairFrom++
+		}
+		if off < shredPageSize {
 			break
 		}
 	}
 
-	order := make([]int, 0, len(spans))
+	spanIdx := 0
+	recordMissing := func(index uint32) {
+		for spanIdx < len(spans) && spans[spanIdx].end <= index {
+			spanIdx++
+		}
+		if spanIdx < len(spans) && spans[spanIdx].start <= index {
+			if !spans[spanIdx].filling {
+				if spans[spanIdx].missStart == spans[spanIdx].missEnd {
+					spans[spanIdx].missStart = len(missBuf)
+				}
+				missBuf = append(missBuf, index)
+				spans[spanIdx].missEnd = len(missBuf)
+			}
+		} else {
+			uncovered = append(uncovered, index)
+		}
+	}
+
+	// Page-wise scan: load pages[p] once per 256 shreds instead of calling get() per shred.
+	index := s.repairFrom
+	for index <= missingThrough {
+		p := index >> shredPageShift
+		pageEnd := (p << shredPageShift) | shredPageMask
+		if pageEnd > missingThrough {
+			pageEnd = missingThrough
+		}
+		var pg *shredPage
+		if p < nPages {
+			pg = pages[p]
+		}
+		if pg == nil {
+			for ; index <= pageEnd; index++ {
+				recordMissing(index)
+				if index == maxDataShredsPerSlot-1 {
+					break
+				}
+			}
+		} else {
+			off := index & shredPageMask
+			endOff := pageEnd & shredPageMask
+			for ; off <= endOff; off++ {
+				if pg[off] == nil {
+					recordMissing((p << shredPageShift) | off)
+				}
+			}
+			index = pageEnd + 1
+		}
+		if pageEnd == maxDataShredsPerSlot-1 {
+			break
+		}
+	}
+
+	if cap(order) < len(spans) {
+		order = make([]int, 0, len(spans))
+	}
 	for i := range spans {
-		if len(spans[i].missing) > 0 && !spans[i].filling {
+		if spans[i].missLen() > 0 {
 			order = append(order, i)
 		}
 	}
-	sort.Slice(order, func(a, b int) bool {
-		na, nb := spans[order[a]].requestsToUnlock(), spans[order[b]].requestsToUnlock()
+	slices.SortFunc(order, func(a, b int) int {
+		na, nb := spans[a].requestsToUnlock(), spans[b].requestsToUnlock()
 		if na != nb {
-			return na < nb
+			return cmp.Compare(na, nb)
 		}
-		return spans[order[a]].start < spans[order[b]].start
+		return cmp.Compare(spans[a].start, spans[b].start)
 	})
 
 	// For a streaming head, one earliest hole gates every later batch. Move
@@ -1180,18 +1593,20 @@ func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, p
 	// and every existing request/admission limit. Without a known layout,
 	// prioritize one earliest missing data index rather than guessing a span.
 	var first []uint32
+	uncoveredOrig := uncovered
 	if prefix {
 		earliest := -1
 		for _, i := range order {
-			if earliest < 0 || spans[i].missing[0] < spans[earliest].missing[0] {
+			if earliest < 0 || missBuf[spans[i].missStart] < missBuf[spans[earliest].missStart] {
 				earliest = i
 			}
 		}
-		if len(uncovered) > 0 && (earliest < 0 || uncovered[0] < spans[earliest].missing[0]) {
+		if len(uncovered) > 0 && (earliest < 0 || uncovered[0] < missBuf[spans[earliest].missStart]) {
 			first = uncovered[:1]
 			uncovered = uncovered[1:]
 		} else if earliest >= 0 {
-			first = spans[earliest].missing[:spans[earliest].requestsToUnlock()]
+			sp := spans[earliest]
+			first = missBuf[sp.missStart : sp.missStart+sp.requestsToUnlock()]
 			for j, i := range order {
 				if i == earliest {
 					order = append(order[:j], order[j+1:]...)
@@ -1200,27 +1615,43 @@ func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, p
 			}
 		}
 	}
-	missing := make([]uint32, 0, min(maxMissing, 64))
-	for _, index := range first {
-		if len(missing) >= maxMissing {
-			return missing
+
+	outCap := len(first) + len(uncovered)
+	for _, i := range order {
+		outCap += spans[i].requestsToUnlock()
+		if outCap >= maxMissing {
+			outCap = maxMissing
+			break
 		}
-		missing = append(missing, index)
+	}
+	if outCap > maxMissing {
+		outCap = maxMissing
+	}
+	var missing []uint32
+	if outCap > 0 {
+		missing = make([]uint32, 0, outCap)
+	}
+	if len(first) > 0 {
+		take := min(len(first), maxMissing-len(missing))
+		missing = append(missing, first[:take]...)
 	}
 	for _, i := range order {
-		span := spans[i]
-		for _, index := range span.missing[:span.requestsToUnlock()] {
-			if len(missing) >= maxMissing {
-				return missing
-			}
-			missing = append(missing, index)
-		}
-	}
-	for _, index := range uncovered {
 		if len(missing) >= maxMissing {
-			return missing
+			break
 		}
-		missing = append(missing, index)
+		sp := spans[i]
+		take := min(sp.requestsToUnlock(), maxMissing-len(missing))
+		missing = append(missing, missBuf[sp.missStart:sp.missStart+take]...)
+	}
+	if len(missing) < maxMissing && len(uncovered) > 0 {
+		take := min(len(uncovered), maxMissing-len(missing))
+		missing = append(missing, uncovered[:take]...)
+	}
+	if sc != nil {
+		sc.spans = spans[:0]
+		sc.missBuf = missBuf[:0]
+		sc.uncovered = uncoveredOrig[:0]
+		sc.order = order[:0]
 	}
 	return missing
 }
@@ -1236,7 +1667,7 @@ func (s *slotState) addCodingShred(shred *Shred) error {
 		return fmt.Errorf("mixed shred versions for slot %d: %d and %d", shred.Slot, s.shredVer, shred.Version)
 	}
 	fec := s.fecSet(shred.FECSetIndex)
-	if _, exists := fec.coding[shred.Position]; exists {
+	if fec.getCoding(shred.Position) != nil {
 		return ErrDuplicateShred
 	}
 	if err := fec.acceptShred(shred); err != nil {
@@ -1249,7 +1680,7 @@ func (s *slotState) addCodingShred(shred *Shred) error {
 	if err := fec.setLayout(layout); err != nil {
 		return err
 	}
-	fec.coding[shred.Position] = shred
+	fec.setCoding(shred.Position, shred)
 	return nil
 }
 
@@ -1364,21 +1795,21 @@ func (a *SlotAssembler) HeadShredDetail(slot uint64) (HeadShredDetail, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	state := a.slots[slot]
-	if state == nil || len(state.shreds) == 0 {
+	if state == nil || state.shreds.len() == 0 {
 		return HeadShredDetail{}, false
 	}
-	d := HeadShredDetail{DataShreds: len(state.shreds), HaveLast: state.haveLast, LastIndex: state.lastIndex}
+	d := HeadShredDetail{DataShreds: state.shreds.len(), HaveLast: state.haveLast, LastIndex: state.lastIndex}
 	first := true
-	for idx, sh := range state.shreds {
+	state.shreds.forEach(func(idx uint32, sh *Shred) {
 		if first || idx > d.MaxIndex {
 			d.MaxIndex = idx
 			d.TopFlags = sh.Flags
 			d.TopRecovered = sh.Recovered
 			first = false
 		}
-	}
+	})
 	d.ContiguousThrough = -1
-	for idx := uint32(0); state.shreds[idx] != nil; idx++ {
+	for idx := uint32(0); state.shreds.get(idx) != nil; idx++ {
 		d.ContiguousThrough = int64(idx)
 	}
 	return d, true
@@ -1489,7 +1920,13 @@ func (a *SlotAssembler) repairRequestsTiered(maxSlots, maxMissingPerSlot int, no
 		}
 	}
 
-	seen := make(map[uint64]struct{}, maxSlots)
+	sc := &a.repairScratch
+	if sc.seen == nil {
+		sc.seen = make(map[uint64]struct{}, maxSlots)
+	} else {
+		clear(sc.seen)
+	}
+	seen := sc.seen
 	appendRequest := func(dst []SlotRepairRequest, slot uint64, maxMissing int, priorityPin bool) []SlotRepairRequest {
 		if len(dst) >= maxSlots {
 			return dst
@@ -1513,10 +1950,10 @@ func (a *SlotAssembler) repairRequestsTiered(maxSlots, maxMissingPerSlot int, no
 			})
 		}
 		liveNow := time.Time{}
-		if live && slot+1 >= a.maxObservedSlot {
+		if live && slot >= a.maxObservedSlot {
 			liveNow = now
 		}
-		if req, ok := state.repairRequestAt(maxMissing, priorityPin && len(dst) == 0 && a.streamSubscriber != nil, liveNow); ok {
+		if req, ok := state.repairRequestAtWithScratch(maxMissing, priorityPin && len(dst) == 0 && a.streamSubscriber != nil, liveNow, sc); ok {
 			seen[slot] = struct{}{}
 			return append(dst, req)
 		}
@@ -1526,8 +1963,8 @@ func (a *SlotAssembler) repairRequestsTiered(maxSlots, maxMissingPerSlot int, no
 	a.prunePriorityRepairSlotsLocked()
 	// Pin insertion order is retention policy, not dependency order. An older
 	// parent can be discovered after its child; give that parent the head share.
-	ordered := append([]uint64(nil), a.priorityRepairOrder...)
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+	ordered := append(sc.ordered[:0], a.priorityRepairOrder...)
+	slices.Sort(ordered)
 	for _, slot := range ordered {
 		// HEAD FIRST: the first priority slot — the one gating emission —
 		// may list up to repairHeadMaxMissing, several times the per-slot
@@ -1547,6 +1984,7 @@ func (a *SlotAssembler) repairRequestsTiered(maxSlots, maxMissingPerSlot int, no
 			break
 		}
 	}
+	sc.ordered = ordered[:0]
 	for slot := start; haveRepairThrough && slot <= repairThrough && len(edge) < maxSlots; slot++ {
 		edge = appendRequest(edge, slot, maxMissingPerSlot, false)
 	}
@@ -1564,122 +2002,245 @@ func (a *SlotAssembler) RepairRequests(maxSlots int, maxMissingPerSlot int) []Sl
 	return out
 }
 
-func (a *SlotAssembler) recoverFEC(state *slotState, fecSetIndex uint32) ([]*Shred, error) {
+type fecRecoveryJob struct {
+	slot             uint64
+	fecSetIndex      uint32
+	layout           fecLayout
+	data             []*Shred
+	coding           []*Shred
+	highestCode      *Shred
+	encoder          reedsolomon.Encoder
+	missingData      int
+	missingDataIndex int
+}
+
+// prepareFECRecoveryLocked snapshots the immutable shred pointers and encoder
+// needed to run Reed-Solomon reconstruction and Merkle root authentication
+// completely off SlotAssembler.mu.
+func (a *SlotAssembler) prepareFECRecoveryLocked(state *slotState, fecSetIndex uint32) (*fecRecoveryJob, *fecState, error) {
 	fec := state.fecSets[fecSetIndex]
 	if fec == nil || !fec.haveLayout {
-		return nil, nil
+		return nil, nil, nil
+	}
+	if fec.recovering {
+		fec.recoveryDirty = true
+		return nil, nil, nil
 	}
 	layout := fec.layout
-	if int(layout.dataShreds)+int(layout.codingShreds) == len(fec.data)+len(fec.coding) {
-		return nil, nil
+	dataCount := int(layout.dataShreds)
+	codingCount := int(layout.codingShreds)
+	inRangeData := 0
+	var missingData int
+	missingDataIndex := -1
+	if dataCount <= fecInlineCap {
+		for idx := 0; idx < dataCount; idx++ {
+			if fec.dataArr[idx] != nil {
+				inRangeData++
+			} else {
+				missingData++
+				missingDataIndex = idx
+			}
+		}
+	} else {
+		for idx := 0; idx < dataCount; idx++ {
+			if fec.getData(uint32(idx)) != nil {
+				inRangeData++
+			} else {
+				missingData++
+				missingDataIndex = idx
+			}
+		}
 	}
-	if len(fec.data)+len(fec.coding) < int(layout.dataShreds) {
-		return nil, nil
+	if missingData == 0 {
+		return nil, nil, nil
 	}
+	inRangeCoding := 0
+	if codingCount <= fecInlineCap && len(fec.codingExtra) == 0 {
+		for pos := 0; pos < codingCount; pos++ {
+			if fec.codingArr[pos] != nil {
+				inRangeCoding++
+			}
+		}
+	} else {
+		fec.forEachCoding(func(pos uint16, _ *Shred) {
+			if int(pos) < codingCount {
+				inRangeCoding++
+			}
+		})
+	}
+	if inRangeData+inRangeCoding < dataCount {
+		return nil, nil, nil
+	}
+	encoder, err := a.fecEncoder(layout)
+	if err != nil {
+		return nil, nil, err
+	}
+	data := make([]*Shred, dataCount)
+	if dataCount <= fecInlineCap {
+		copy(data, fec.dataArr[:dataCount])
+	} else {
+		copy(data, fec.dataArr[:fecInlineCap])
+		for idx, shred := range fec.dataExtra {
+			if idx < uint32(dataCount) {
+				data[idx] = shred
+			}
+		}
+	}
+	coding := make([]*Shred, codingCount)
+	var highestCode *Shred
+	if codingCount <= fecInlineCap {
+		for pos := 0; pos < codingCount; pos++ {
+			if shred := fec.codingArr[pos]; shred != nil {
+				coding[pos] = shred
+				highestCode = shred
+			}
+		}
+	} else {
+		fec.forEachCoding(func(pos uint16, shred *Shred) {
+			if int(pos) < codingCount {
+				coding[pos] = shred
+				if highestCode == nil || shred.Position > highestCode.Position {
+					highestCode = shred
+				}
+			}
+		})
+	}
+	return &fecRecoveryJob{
+		slot:             state.slot,
+		fecSetIndex:      fecSetIndex,
+		layout:           layout,
+		data:             data,
+		coding:           coding,
+		highestCode:      highestCode,
+		encoder:          encoder,
+		missingData:      missingData,
+		missingDataIndex: missingDataIndex,
+	}, fec, nil
+}
 
-	scratch := a.recoveryScratch()
-	defer scratch.release()
-	total := int(layout.dataShreds) + int(layout.codingShreds)
+func executeFECRecoveryJob(job *fecRecoveryJob) ([]*Shred, error) {
+	scratch := acquireFECRecoveryScratch()
+	defer releaseFECRecoveryScratch(scratch)
+	layout := job.layout
+	dataCount := int(layout.dataShreds)
+	codingCount := int(layout.codingShreds)
+	total := dataCount + codingCount
 	shards := scratch.shardSlice(total)
-	for idx, shred := range fec.data {
-		if idx >= uint32(layout.dataShreds) {
+	for idx := 0; idx < dataCount; idx++ {
+		shred := job.data[idx]
+		if shred == nil {
 			continue
 		}
 		shard, err := shred.erasureShard()
 		if err != nil {
 			return nil, err
 		}
-		// ReconstructSome treats present shards as read-only and only fills the
-		// requested missing entries, so the owned shred payload can be passed
-		// directly without another full-shard copy.
-		shards[int(idx)] = shard
+		shards[idx] = shard
 	}
-	for pos, shred := range fec.coding {
-		if pos >= layout.codingShreds {
+	for pos := 0; pos < codingCount; pos++ {
+		shred := job.coding[pos]
+		if shred == nil {
 			continue
 		}
 		shard, err := shred.erasureShard()
 		if err != nil {
 			return nil, err
 		}
-		shards[int(layout.dataShreds)+int(pos)] = shard
+		shards[dataCount+pos] = shard
 	}
-	// Absent shards get private scratch capacity, so Reed-Solomon writes into
-	// it instead of allocating. Their contents are copied or hashed before
-	// recoverFEC returns.
 	for i := range shards {
 		if shards[i] == nil {
 			shards[i] = scratch.emptyShard(i, layout.shardSize)
 		}
 	}
-	var missingData int
-	missingDataIndex := -1
-	for idx := 0; idx < int(layout.dataShreds); idx++ {
-		if fec.data[uint32(idx)] == nil {
-			missingData++
-			missingDataIndex = idx
-		}
-	}
-	if missingData == 0 {
-		return nil, nil
-	}
-	if missingData == 1 &&
+	if job.missingData == 1 &&
 		layout.dataShreds == rsrecover.DataShards &&
 		layout.codingShreds == rsrecover.CodingShards {
 		presence, err := rsrecover.Presence(shards)
 		if err != nil {
 			return nil, err
 		}
-		dst := scratch.emptyShard(missingDataIndex, layout.shardSize)[:layout.shardSize]
-		if err := rsrecover.RecoverOneData(presence, missingDataIndex, shards, dst); err != nil {
-			return nil, fmt.Errorf("recover one FEC data shred slot %d fec_set=%d: %w", state.slot, fecSetIndex, err)
+		dst := scratch.emptyShard(job.missingDataIndex, layout.shardSize)[:layout.shardSize]
+		if err := rsrecover.RecoverOneData(presence, job.missingDataIndex, shards, dst); err != nil {
+			return nil, fmt.Errorf("recover one FEC data shred slot %d fec_set=%d: %w", job.slot, job.fecSetIndex, err)
 		}
-		shred, err := fec.recoveredOwnedDataShred(uint32(missingDataIndex), dst)
+		shred, err := recoveredOwnedDataShredFromCode(job.slot, job.fecSetIndex, job.highestCode, uint32(job.missingDataIndex), dst)
 		if err != nil {
 			return nil, err
 		}
-		shards[missingDataIndex] = dst
+		shards[job.missingDataIndex] = dst
 		recovered := []*Shred{shred}
-		if err := a.authenticateRecoveredFEC(fec, shards, recovered, scratch); err != nil {
+		if err := authenticateRecoveredFECJob(job, shards, recovered, scratch); err != nil {
 			return nil, err
 		}
 		return recovered, nil
 	}
 
 	required := scratch.requiredSlice(total)
-	for idx := 0; idx < int(layout.dataShreds); idx++ {
-		required[idx] = fec.data[uint32(idx)] == nil
+	for idx := 0; idx < dataCount; idx++ {
+		required[idx] = job.data[idx] == nil
 	}
-	encoder, err := a.fecEncoder(layout)
-	if err != nil {
-		return nil, err
-	}
-	if err := encoder.ReconstructSome(shards, required); err != nil {
+	if err := job.encoder.ReconstructSome(shards, required); err != nil {
 		if errors.Is(err, reedsolomon.ErrTooFewShards) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("recover FEC set slot %d fec_set=%d: %w", state.slot, fecSetIndex, err)
+		return nil, fmt.Errorf("recover FEC set slot %d fec_set=%d: %w", job.slot, job.fecSetIndex, err)
 	}
 
 	var recovered []*Shred
-	for idx := 0; idx < int(layout.dataShreds); idx++ {
+	for idx := 0; idx < dataCount; idx++ {
 		if !required[idx] {
 			continue
 		}
 		shard := shards[idx]
 		if len(shard) != layout.shardSize {
-			return nil, fmt.Errorf("recover FEC set slot %d fec_set=%d: recovered shard %d size %d, want %d", state.slot, fecSetIndex, idx, len(shard), layout.shardSize)
+			return nil, fmt.Errorf("recover FEC set slot %d fec_set=%d: recovered shard %d size %d, want %d", job.slot, job.fecSetIndex, idx, len(shard), layout.shardSize)
 		}
-		shred, err := fec.recoveredOwnedDataShred(uint32(idx), shard)
+		shred, err := recoveredOwnedDataShredFromCode(job.slot, job.fecSetIndex, job.highestCode, uint32(idx), shard)
 		if err != nil {
 			return nil, err
 		}
 		recovered = append(recovered, shred)
 	}
-	if err := a.authenticateRecoveredFEC(fec, shards, recovered, scratch); err != nil {
+	if err := authenticateRecoveredFECJob(job, shards, recovered, scratch); err != nil {
 		return nil, err
 	}
 	return recovered, nil
+}
+
+func recoveredOwnedDataShredFromCode(slot uint64, fecSetIndex uint32, code *Shred, dataIndex uint32, shard []byte) (*Shred, error) {
+	if code == nil {
+		return nil, fmt.Errorf("recover FEC set slot %d fec_set=%d: no coding shred template", slot, fecSetIndex)
+	}
+	payload := make([]byte, dataPayloadSize)
+	copy(payload[:shredSignatureSize], code.Signature[:])
+	copy(payload[shredSignatureSize:], shard)
+	shred, err := parseOwnedShred(payload)
+	if err != nil {
+		return nil, fmt.Errorf("parse recovered data shred slot %d fec_set=%d data_index=%d: %w", slot, fecSetIndex, dataIndex, err)
+	}
+	expectedVariant, ok := merkleCounterpartVariant(code.Variant, ShredTypeData)
+	if !ok {
+		return nil, fmt.Errorf("recover FEC set slot %d fec_set=%d: unsupported coding variant 0x%02x", slot, fecSetIndex, code.Variant)
+	}
+	if shred.Type != ShredTypeData ||
+		shred.Variant != expectedVariant ||
+		shred.Slot != slot ||
+		shred.FECSetIndex != fecSetIndex ||
+		shred.Index != fecSetIndex+dataIndex ||
+		shred.Version != code.Version {
+		return nil, fmt.Errorf("recover FEC set slot %d fec_set=%d: invalid recovered data shred index=%d slot=%d variant=0x%02x version=%d", slot, fecSetIndex, shred.Index, shred.Slot, shred.Variant, shred.Version)
+	}
+	shred.Recovered = true
+	return shred, nil
+}
+
+func (a *SlotAssembler) recoverFEC(state *slotState, fecSetIndex uint32) ([]*Shred, error) {
+	job, _, err := a.prepareFECRecoveryLocked(state, fecSetIndex)
+	if err != nil || job == nil {
+		return nil, err
+	}
+	return executeFECRecoveryJob(job)
 }
 
 func (a *SlotAssembler) fecEncoder(layout fecLayout) (reedsolomon.Encoder, error) {
@@ -1707,8 +2268,6 @@ func (s *slotState) fecSet(fecSetIndex uint32) *fecState {
 	fec = &fecState{
 		slot:        s.slot,
 		fecSetIndex: fecSetIndex,
-		data:        make(map[uint32]*Shred),
-		coding:      make(map[uint16]*Shred),
 	}
 	s.fecSets[fecSetIndex] = fec
 	return fec
@@ -1725,7 +2284,7 @@ func (s *slotState) addDataToFEC(shred *Shred) error {
 	if err := fec.acceptShred(shred); err != nil {
 		return err
 	}
-	fec.data[shred.Index-shred.FECSetIndex] = shred
+	fec.setData(shred.Index-shred.FECSetIndex, shred)
 	return nil
 }
 
@@ -1792,52 +2351,24 @@ func (s *Shred) fecLayout() (fecLayout, error) {
 	}, nil
 }
 
-func (f *fecState) recoveredOwnedDataShred(dataIndex uint32, shard []byte) (*Shred, error) {
-	code := f.firstCodingShred()
-	if code == nil {
-		return nil, fmt.Errorf("recover FEC set slot %d fec_set=%d: no coding shred template", f.slot, f.fecSetIndex)
-	}
-	payload := make([]byte, dataPayloadSize)
-	copy(payload[:shredSignatureSize], code.Signature[:])
-	copy(payload[shredSignatureSize:], shard)
-	// payload is fresh and owned here, so the shred keeps it rather than a
-	// second copy. shard may be recovery scratch and is not retained.
-	shred, err := parseOwnedShred(payload)
-	if err != nil {
-		return nil, fmt.Errorf("parse recovered data shred slot %d fec_set=%d data_index=%d: %w", f.slot, f.fecSetIndex, dataIndex, err)
-	}
-	expectedVariant, ok := merkleCounterpartVariant(code.Variant, ShredTypeData)
-	if !ok {
-		return nil, fmt.Errorf("recover FEC set slot %d fec_set=%d: unsupported coding variant 0x%02x", f.slot, f.fecSetIndex, code.Variant)
-	}
-	if shred.Type != ShredTypeData ||
-		shred.Variant != expectedVariant ||
-		shred.Slot != f.slot ||
-		shred.FECSetIndex != f.fecSetIndex ||
-		shred.Index != f.fecSetIndex+dataIndex ||
-		shred.Version != code.Version {
-		return nil, fmt.Errorf("recover FEC set slot %d fec_set=%d: invalid recovered data shred index=%d slot=%d variant=0x%02x version=%d", f.slot, f.fecSetIndex, shred.Index, shred.Slot, shred.Variant, shred.Version)
-	}
-	shred.Recovered = true
-	return shred, nil
-}
-
-func (f *fecState) firstCodingShred() *Shred {
-	for _, shred := range f.coding {
-		return shred
-	}
-	return nil
-}
-
 func (s *slotState) complete() bool {
 	if !s.haveLast {
 		return false
 	}
+	nShreds := s.shreds.len()
+	if s.dataCountOf == nShreds && s.dataCountLast == s.lastIndex {
+		return s.dataCountWithinLast == s.lastIndex+1
+	}
+	var count uint32
 	for idx := uint32(0); idx <= s.lastIndex; idx++ {
-		if s.shreds[idx] == nil {
+		if s.shreds.get(idx) == nil {
 			return false
 		}
+		count++
 	}
+	s.dataCountWithinLast = count
+	s.dataCountOf = nShreds
+	s.dataCountLast = s.lastIndex
 	return true
 }
 
@@ -1845,10 +2376,11 @@ func (s *slotState) orderedShreds() []*Shred {
 	// Normal completed slots contain exactly the contiguous range 0..lastIndex.
 	// Keep the sparse fallback: malformed tails and focused partial-state callers
 	// must not silently lose shreds beyond the last-in-slot marker.
-	if s.haveLast && uint64(len(s.shreds)) == uint64(s.lastIndex)+1 {
-		out := make([]*Shred, len(s.shreds))
+	nShreds := s.shreds.len()
+	if s.haveLast && uint64(nShreds) == uint64(s.lastIndex)+1 {
+		out := make([]*Shred, nShreds)
 		for idx := range out {
-			shred := s.shreds[uint32(idx)]
+			shred := s.shreds.get(uint32(idx))
 			if shred == nil || shred.Index != uint32(idx) {
 				return s.sortedShreds()
 			}
@@ -1860,14 +2392,22 @@ func (s *slotState) orderedShreds() []*Shred {
 }
 
 func (s *slotState) sortedShreds() []*Shred {
-	indexes := make([]int, 0, len(s.shreds))
-	for idx := range s.shreds {
-		indexes = append(indexes, int(idx))
+	nShreds := s.shreds.len()
+	if len(s.shreds.extra) == 0 {
+		out := make([]*Shred, 0, nShreds)
+		s.shreds.forEach(func(_ uint32, sh *Shred) {
+			out = append(out, sh)
+		})
+		return out
 	}
+	indexes := make([]int, 0, nShreds)
+	s.shreds.forEach(func(idx uint32, _ *Shred) {
+		indexes = append(indexes, int(idx))
+	})
 	sort.Ints(indexes)
 	out := make([]*Shred, 0, len(indexes))
 	for _, idx := range indexes {
-		out = append(out, s.shreds[uint32(idx)])
+		out = append(out, s.shreds.get(uint32(idx)))
 	}
 	return out
 }
@@ -2053,21 +2593,33 @@ func (s *slotState) fecSetMerkleRoots() ([]solana.Hash, error) {
 func (f *fecState) merkleRoot() (solana.Hash, bool, error) {
 	// Preserve the old lowest-data-index, then lowest-coding-position choice,
 	// including its first error. Unsupported variants and recovered data have
-	// no usable proof. Selecting the minimum needs neither sorting nor scratch.
-	selected := f.data[0]
+	// no usable proof. Scanning inline arrays in index order finds the minimum
+	// on the very first match with zero sorting or map iteration.
+	var selected *Shred
 	var first uint32
-	// Relative index zero is already the minimum. Repair or legacy/malformed
-	// inputs may lack that proof and still take the general selection path.
-	if !hasMerkleRootProof(selected) || selected.Recovered {
-		selected = nil
-		for idx, shred := range f.data {
+	for idx := uint32(0); idx < fecInlineCap; idx++ {
+		if shred := f.dataArr[idx]; shred != nil && hasMerkleRootProof(shred) && !shred.Recovered {
+			selected = shred
+			break
+		}
+	}
+	if selected == nil && len(f.dataExtra) > 0 {
+		for idx, shred := range f.dataExtra {
 			if hasMerkleRootProof(shred) && !shred.Recovered && (selected == nil || idx < first) {
 				selected, first = shred, idx
 			}
 		}
 	}
 	if selected == nil {
-		for pos, shred := range f.coding {
+		for pos := uint16(0); pos < fecInlineCap; pos++ {
+			if shred := f.codingArr[pos]; shred != nil && hasMerkleRootProof(shred) {
+				selected = shred
+				break
+			}
+		}
+	}
+	if selected == nil && len(f.codingExtra) > 0 {
+		for pos, shred := range f.codingExtra {
 			if hasMerkleRootProof(shred) && (selected == nil || uint32(pos) < first) {
 				selected, first = shred, uint32(pos)
 			}

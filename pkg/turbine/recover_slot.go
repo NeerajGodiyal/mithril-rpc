@@ -24,7 +24,7 @@ func RecoverSlotDataShreds(slot uint64, packets [][]byte) ([][]byte, error) {
 		}
 		out = make([][]byte, 0, state.lastIndex+1)
 		for idx := uint32(0); idx <= state.lastIndex; idx++ {
-			shred := state.shreds[idx]
+			shred := state.shreds.get(idx)
 			if shred == nil {
 				out = nil
 				return

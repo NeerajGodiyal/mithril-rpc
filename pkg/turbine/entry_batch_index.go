@@ -1,6 +1,9 @@
 package turbine
 
-import "math/bits"
+import (
+	"math/bits"
+	"sync"
+)
 
 // Three levels cover all 65,536 permitted data-shred indexes. Successor and
 // predecessor queries touch a bounded number of words, even in adversarial order.
@@ -75,9 +78,18 @@ type entryBatchIndex struct {
 	missing shredIndexBits
 	ends    shredIndexBits
 	emitted [batchIndexWords]uint64
+	maxWord uint32
+	hasAny  bool
 }
 
+var entryBatchIndexPool sync.Pool
+
 func newEntryBatchIndex() *entryBatchIndex {
+	if raw := entryBatchIndexPool.Get(); raw != nil {
+		if b, ok := raw.(*entryBatchIndex); ok {
+			return b
+		}
+	}
 	b := new(entryBatchIndex)
 	for i := range b.missing.words {
 		b.missing.words[i] = ^uint64(0)
@@ -89,6 +101,33 @@ func newEntryBatchIndex() *entryBatchIndex {
 	return b
 }
 
+func releaseEntryBatchIndex(b *entryBatchIndex) {
+	if b == nil {
+		return
+	}
+	if b.hasAny {
+		limit := int(b.maxWord)
+		if limit >= batchIndexWords {
+			limit = batchIndexWords - 1
+		}
+		for w := 0; w <= limit; w++ {
+			b.missing.words[w] = ^uint64(0)
+			b.ends.words[w] = 0
+			b.emitted[w] = 0
+		}
+		gLimit := limit / 64
+		for g := 0; g <= gLimit; g++ {
+			b.missing.groups[g] = ^uint64(0)
+			b.ends.groups[g] = 0
+		}
+		b.missing.top = (uint64(1) << len(b.missing.groups)) - 1
+		b.ends.top = 0
+		b.maxWord = 0
+		b.hasAny = false
+	}
+	entryBatchIndexPool.Put(b)
+}
+
 // One insertion can complete its containing batch, and, if it provides a new
 // DATA_COMPLETE boundary, the immediately following batch. All other batches
 // are unchanged. A range is emitted once, only when every data index is present.
@@ -96,6 +135,11 @@ func newEntryBatchIndex() *entryBatchIndex {
 func (b *entryBatchIndex) add(i uint32, dataComplete bool) (ready [2]shredBatchRange, n int) {
 	if i >= maxDataShredsPerSlot {
 		return ready, 0
+	}
+	w := i / 64
+	if !b.hasAny || w > b.maxWord {
+		b.maxWord = w
+		b.hasAny = true
 	}
 	b.missing.clear(i)
 	if dataComplete {
@@ -153,9 +197,9 @@ func (a *SlotAssembler) notePrefetchShredLocked(s *slotState, sh *Shred) {
 	}
 	if s.batchIndex == nil {
 		s.batchIndex = newEntryBatchIndex()
-		for _, existing := range s.shreds {
+		s.shreds.forEach(func(_ uint32, existing *Shred) {
 			s.discoverEntryBatch(existing)
-		}
+		})
 	} else {
 		s.discoverEntryBatch(sh)
 	}

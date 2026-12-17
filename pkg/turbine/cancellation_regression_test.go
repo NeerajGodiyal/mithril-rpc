@@ -105,7 +105,6 @@ func TestCanceledQueuedSlotCompletionReleasesTokenWithoutPoisoning(t *testing.T)
 	// Use an inert first token solely to occupy the one completion worker.
 	blockerState := &slotState{
 		slot:       76,
-		shreds:     make(map[uint32]*Shred),
 		fecSets:    make(map[uint32]*fecState),
 		lastIndex:  ^uint32(0),
 		completing: true,

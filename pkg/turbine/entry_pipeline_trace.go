@@ -323,7 +323,7 @@ func traceFECDeficit(s *slotState, index uint32) int {
 	if f == nil || !f.haveLayout {
 		return -1
 	}
-	return max(0, int(f.layout.dataShreds)-len(f.data)-len(f.coding))
+	return max(0, int(f.layout.dataShreds)-f.numData()-f.numCoding())
 }
 func traceRepairResponse(rec outstandingRepairRequest, sh *Shred, peer string, late bool) {
 	if !entryTraceSelected(sh.Slot) {

@@ -132,7 +132,7 @@ func TestHydrateSlotSkipsCodingWhenDataComplete(t *testing.T) {
 	state := r.assembler.slots[710]
 	require.NotNil(t, state)
 	for _, fec := range state.fecSets {
-		require.Empty(t, fec.coding)
+		require.Zero(t, fec.numCoding())
 	}
 }
 

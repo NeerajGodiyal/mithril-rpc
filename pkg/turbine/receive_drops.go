@@ -13,22 +13,59 @@ var kernelShredDrops atomic.Uint64
 // receive sockets (Linux SO_RXQ_OVFL), zero where unsupported.
 func KernelShredDrops() uint64 { return kernelShredDrops.Load() }
 
+const (
+	socketDropsSeen    uint64 = 1 << 32
+	socketDropsWrapped uint64 = 1 << 33
+)
+
 // socketDrops follows one socket's cumulative drop counter and adds its
-// growth to the process total. Only that socket's reader goroutine calls it.
+// growth to the process total across concurrent reader goroutines without
+// mutex contention on the steady-state hot path.
 type socketDrops struct {
-	seen bool
-	last uint32
+	state atomic.Uint64 // low 32 bits: last uint32; bit 32: seen; bit 33: wrapped
 }
 
 func (d *socketDrops) observe(cumulative uint32) {
-	if d.seen && cumulative != d.last {
-		// uint32 subtraction handles the counter wrapping.
-		kernelShredDrops.Add(uint64(cumulative - d.last))
-	} else if !d.seen && cumulative != 0 {
-		// Drops before the first packet we read still happened on our socket.
-		kernelShredDrops.Add(uint64(cumulative))
+	for {
+		cur := d.state.Load()
+		if cur&socketDropsSeen == 0 {
+			next := socketDropsSeen | uint64(cumulative)
+			if d.state.CompareAndSwap(cur, next) {
+				// Drops before the first packet we read still happened on our socket.
+				if cumulative != 0 {
+					kernelShredDrops.Add(uint64(cumulative))
+				}
+				return
+			}
+			continue
+		}
+		last := uint32(cur)
+		delta := cumulative - last
+		if delta == 0 {
+			return
+		}
+		var next uint64
+		if cumulative > last {
+			// Before the first 2^32 wraparound, sk_drops starts at 0 and only
+			// increments, so any value > last is strictly newer (even jumps >= 2^31).
+			// After wraparound, a lagging concurrent reader can still deliver a
+			// pre-wrap sample > last, so require a positive signed delta (< 2^31).
+			if cur&socketDropsWrapped != 0 && int32(delta) <= 0 {
+				return
+			}
+			next = (cur & (socketDropsSeen | socketDropsWrapped)) | uint64(cumulative)
+		} else if int32(delta) > 0 {
+			// cumulative < last with a forward modular distance < 2^31:
+			// genuine uint32 wraparound rather than a stale out-of-order sample.
+			next = socketDropsSeen | socketDropsWrapped | uint64(cumulative)
+		} else {
+			return
+		}
+		if d.state.CompareAndSwap(cur, next) {
+			kernelShredDrops.Add(uint64(delta))
+			return
+		}
 	}
-	d.seen, d.last = true, cumulative
 }
 
 func unsafePointer(b *byte) unsafe.Pointer { return unsafe.Pointer(b) }

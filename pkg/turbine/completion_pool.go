@@ -95,6 +95,24 @@ func newSlotCompletionPool(assembler *SlotAssembler, resetGate *sync.RWMutex, on
 	return p
 }
 
+func (p *slotCompletionPool) tryEnqueue(ctx context.Context, work *slotCompletionWork, hydrated bool) bool {
+	if p == nil || work == nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case p.jobs <- queuedSlotCompletion{work: work, hydrated: hydrated, ctx: ctx}:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *slotCompletionPool) enqueue(ctx context.Context, work *slotCompletionWork, hydrated bool) bool {
 	if p == nil || work == nil {
 		return true

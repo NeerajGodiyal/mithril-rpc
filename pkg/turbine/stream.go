@@ -72,6 +72,7 @@ func NewDetachedStreamMarker(g StreamGeneration, start, end uint32, kind StreamM
 	view.Marker = kind
 	view.ParentSlot = parentSlot
 	view.ParentBlockID = parentBlockID
+	view.HasParentBlockID = kind == StreamMarkerHeader || kind == StreamMarkerUpdateParent
 	return view
 }
 
@@ -100,9 +101,11 @@ type StreamBatch struct {
 	Generation StreamGeneration
 	Start, End uint32
 	Marker     StreamMarkerKind
-	// Parent fields are set for header and UpdateParent markers.
+	// Parent fields are set for header/UpdateParent markers, and ParentSlot is
+	// also populated on pre-Alpenglow start==0 entry batches from shred ParentOffset.
 	ParentSlot        uint64
 	ParentBlockID     solana.Hash
+	HasParentBlockID  bool
 	ReplayFECSetIndex uint32
 	// Transactions is empty for markers and for batches that failed to decode.
 	Transactions []*solana.Transaction
@@ -356,6 +359,7 @@ func buildStreamBatch(g StreamGeneration, batch *prefetchedShredBatch) *StreamBa
 	case batch.marker && batch.parent != nil:
 		view.ParentSlot = batch.parent.ParentSlot
 		view.ParentBlockID = batch.parent.ParentBlockID
+		view.HasParentBlockID = true
 		view.ReplayFECSetIndex = batch.parent.ReplayFECSetIndex
 		if batch.parent.FromUpdateParent {
 			view.Marker = StreamMarkerUpdateParent
@@ -369,6 +373,7 @@ func buildStreamBatch(g StreamGeneration, batch *prefetchedShredBatch) *StreamBa
 		// component boundary: nothing to execute, nothing to select.
 		view.Marker = StreamMarkerFooter
 	default:
+		view.ParentSlot = batch.parentSlot
 		view.Transactions = batch.transactions
 	}
 	return view

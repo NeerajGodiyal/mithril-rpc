@@ -13,26 +13,26 @@ import (
 
 func TestCompletedShredOrderPreservesSparseAndExtraTails(t *testing.T) {
 	for _, indexes := range [][]uint32{{0, 1, 2}, {0, 2, 3}, {0, 1, 2, 9}, {1, 3, 7}} {
-		s := &slotState{haveLast: true, lastIndex: 2, shreds: make(map[uint32]*Shred)}
+		s := &slotState{haveLast: true, lastIndex: 2}
 		for _, idx := range indexes {
-			s.shreds[idx] = &Shred{Index: idx, Type: ShredTypeData}
+			s.shreds.set(idx, &Shred{Index: idx, Type: ShredTypeData})
 		}
 		got := s.orderedShreds()
 		require.Len(t, got, len(indexes))
 		for i, idx := range indexes {
-			require.Same(t, s.shreds[idx], got[i])
+			require.Same(t, s.shreds.get(idx), got[i])
 		}
 	}
 }
 
 func TestOrderedEntryDecodeMatchesPublicUnorderedDecode(t *testing.T) {
 	packets := agavePaddedSlot1752420Packets(t)
-	s := &slotState{shreds: make(map[uint32]*Shred)}
+	s := &slotState{}
 	var shuffled []*Shred
 	for _, packet := range packets {
 		shred, err := ParseShred(packet)
 		require.NoError(t, err)
-		s.shreds[shred.Index] = shred
+		s.shreds.set(shred.Index, shred)
 		shuffled = append(shuffled, shred)
 	}
 	for i, j := 0, len(shuffled)-1; i < j; i, j = i+1, j-1 {
@@ -52,7 +52,8 @@ func TestAuthenticatedFECRootRejectsChangedInputAndReplacement(t *testing.T) {
 	var verifier shredSigCache
 	root, err := verifier.verifyShredRoot(shred, leader)
 	require.NoError(t, err)
-	f := &fecState{data: map[uint32]*Shred{0: shred}}
+	f := &fecState{}
+	f.setData(0, shred)
 	f.rememberAuthenticatedRoot(shred, root)
 	cached := f.rootCache
 	require.True(t, cached.matches(shred))
@@ -84,7 +85,7 @@ func TestAuthenticatedFECRootRejectsChangedInputAndReplacement(t *testing.T) {
 	shred.Payload[dataHeaderSize] ^= 1
 	replacement := *shred
 	require.False(t, cached.matches(&replacement))
-	f.data[0] = &replacement
+	f.setData(0, &replacement)
 	got, ok, err = f.merkleRoot()
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -120,8 +121,10 @@ func TestAuthenticatedFECRootAdmissionAndReset(t *testing.T) {
 }
 
 func referenceFECRoot(f *fecState) (solana.Hash, bool, error) {
-	for _, idx := range sortedUint32Keys(f.data) {
-		s := f.data[idx]
+	dataMap := make(map[uint32]*Shred, f.numData())
+	f.forEachData(func(idx uint32, s *Shred) { dataMap[idx] = s })
+	for _, idx := range sortedUint32Keys(dataMap) {
+		s := dataMap[idx]
 		if s == nil || s.Recovered {
 			continue
 		}
@@ -131,8 +134,10 @@ func referenceFECRoot(f *fecState) (solana.Hash, bool, error) {
 		}
 		return root, err == nil, err
 	}
-	for _, idx := range sortedUint16Keys(f.coding) {
-		s := f.coding[idx]
+	codingMap := make(map[uint16]*Shred, f.numCoding())
+	f.forEachCoding(func(pos uint16, s *Shred) { codingMap[pos] = s })
+	for _, idx := range sortedUint16Keys(codingMap) {
+		s := codingMap[idx]
 		if s == nil {
 			continue
 		}
@@ -152,7 +157,7 @@ func FuzzFECRootSelectionMatchesSortedReference(f *testing.F) {
 		if len(choices) > 512 {
 			t.Skip()
 		}
-		state := &fecState{data: make(map[uint32]*Shred), coding: make(map[uint16]*Shred)}
+		state := &fecState{}
 		for i, choice := range choices {
 			s := &Shred{Variant: merkleDataVariant, Type: ShredType(choice % 3), Payload: bytes.Repeat([]byte{choice}, dataPayloadSize)}
 			switch choice % 5 {
@@ -166,9 +171,9 @@ func FuzzFECRootSelectionMatchesSortedReference(f *testing.F) {
 				s.Payload = s.Payload[:20]
 			}
 			if i%2 == 0 {
-				state.data[uint32(choice)] = s
+				state.setData(uint32(choice), s)
 			} else {
-				state.coding[uint16(choice)] = s
+				state.setCoding(uint16(choice), s)
 			}
 		}
 		want, wantOK, wantErr := referenceFECRoot(state)
@@ -185,7 +190,7 @@ func FuzzFECRootSelectionMatchesSortedReference(f *testing.F) {
 
 func TestFECRootCacheKeepsDeterministicDataPrecedence(t *testing.T) {
 	packets := append(localnetMerkleShreds(t, "d"), localnetMerkleShreds(t, "c")...)
-	f := &fecState{data: make(map[uint32]*Shred), coding: make(map[uint16]*Shred)}
+	f := &fecState{}
 	var shreds []*Shred
 	for _, packet := range packets {
 		s, err := ParseShred(packet)
@@ -206,9 +211,9 @@ func TestFECRootCacheKeepsDeterministicDataPrecedence(t *testing.T) {
 		root, err := s.MerkleRoot()
 		require.NoError(t, err)
 		if s.Type == ShredTypeData {
-			f.data[s.Index-s.FECSetIndex] = s
+			f.setData(s.Index-s.FECSetIndex, s)
 		} else {
-			f.coding[s.Position] = s
+			f.setCoding(s.Position, s)
 		}
 		f.rememberAuthenticatedRoot(s, root)
 		want, wantOK, wantErr := referenceFECRoot(f)
@@ -217,9 +222,9 @@ func TestFECRootCacheKeepsDeterministicDataPrecedence(t *testing.T) {
 		require.Equal(t, wantOK, gotOK)
 		require.Equal(t, want, got)
 	}
-	for _, s := range f.data {
+	f.forEachData(func(_ uint32, s *Shred) {
 		s.Recovered = true
-	}
+	})
 	want, wantOK, wantErr := referenceFECRoot(f)
 	got, gotOK, gotErr := f.merkleRoot()
 	require.Equal(t, wantErr, gotErr)

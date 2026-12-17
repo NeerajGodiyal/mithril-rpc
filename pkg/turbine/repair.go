@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -86,7 +87,7 @@ const (
 	// Repair of a node at the live tip (see liveTipRepair). Catch-up keeps the
 	// constants above.
 	liveTipMaxLag           = 8 // slots from the newest executed to the newest observed
-	liveTipScanInterval     = 25 * time.Millisecond
+	liveTipScanInterval     = 10 * time.Millisecond
 	liveTipRetryHeadEndgame = 50 * time.Millisecond
 	liveTipRetryHeadNear    = 80 * time.Millisecond
 	liveTipRetryHeadFar     = 150 * time.Millisecond
@@ -328,11 +329,17 @@ type repairClient struct {
 	identity     *identity.Holder
 	peerSource   RepairPeerSource
 
-	mu          sync.Mutex
-	outstanding map[repairRequestKey]outstandingRepairRequest
-	byResponse  map[repairResponseKey]repairRequestKey
-	inflight    map[shredKey]*shredInflight
-	perPeer     map[repairAddressKey]*peerRecord
+	mu                 sync.Mutex
+	outstanding        map[repairRequestKey]outstandingRepairRequest
+	outstandingBySlot  map[uint64]int
+	outstandingTracked int
+	byResponse         map[repairResponseKey]repairRequestKey
+	inflight           map[shredKey]*shredInflight
+	bySlot             map[uint64]map[shredKey]struct{}
+	bySlotTracked      int
+	perPeer            map[repairAddressKey]*peerRecord
+	liveTracking       atomic.Bool
+	inflightCount      atomic.Int64
 	// Selection counters. Three SEPARATE counters on purpose: gateCursor
 	// only decides exploit-vs-explore, rankedCursor rings the ranked set,
 	// exploreCursor rings the full set. Sharing one counter between the %4
@@ -398,6 +405,7 @@ func newRepairClient(holder *identity.Holder, peerSource RepairPeerSource) (*rep
 		outstanding:  make(map[repairRequestKey]outstandingRepairRequest),
 		byResponse:   make(map[repairResponseKey]repairRequestKey),
 		inflight:     make(map[shredKey]*shredInflight),
+		bySlot:       make(map[uint64]map[shredKey]struct{}),
 		perPeer:      make(map[repairAddressKey]*peerRecord),
 		expiredCur:   make(map[repairResponseKey]outstandingRepairRequest, repairExpiredGenMin),
 	}
@@ -415,13 +423,14 @@ func (c *repairClient) wakePriority() {
 }
 
 func (c *repairClient) run(ctx context.Context, conn *net.UDPConn, assembler *SlotAssembler) {
+	c.liveTracking.Store(true)
 	interval := func() time.Duration {
 		if c.liveTip.Load() {
 			return liveTipScanInterval
 		}
 		return repairScanInterval
 	}
-	runRepairSchedule(ctx, c.priorityWake, interval, 20*time.Millisecond, func() {
+	runRepairSchedule(ctx, c.priorityWake, interval, 2*time.Millisecond, func() {
 		c.expireOutstanding(time.Now())
 		c.repairOnce(conn, assembler)
 	})
@@ -717,7 +726,7 @@ func (c *repairClient) matchShredResponse(packet []byte, from *net.UDPAddr, shre
 		delete(c.expiredPrev, responseKey)
 	} else {
 		delete(c.byResponse, responseKey)
-		delete(c.outstanding, reqKey)
+		c.deleteOutstandingLocked(reqKey)
 		// A timely answer releases this attempt's inflight slot. Late answers
 		// do NOT: their slot was already released at accounting expiry, so
 		// decrementing again would underflow the shred's count.
@@ -799,7 +808,7 @@ func headPolicy(missing int) retryPolicy {
 }
 
 // liveTipRepair tunes repair while the newest executed slot is within
-// liveTipMaxLag of the newest observed one: scans every 25 ms, a second peer
+// liveTipMaxLag of the newest observed one: scans every 10 ms, a second peer
 // when the first stays silent, a short wait for sets Turbine is still filling,
 // and fewer, faster peers. MITHRIL_LIVE_TIP_REPAIR=0 turns it off.
 var liveTipRepair = os.Getenv("MITHRIL_LIVE_TIP_REPAIR") != "0"
@@ -839,6 +848,9 @@ func (c *repairClient) satisfyDataShred(shred *Shred) {
 	if c == nil || shred == nil || shred.Type != ShredTypeData {
 		return
 	}
+	if c.liveTracking.Load() && c.inflightCount.Load() == 0 {
+		return
+	}
 	c.mu.Lock()
 	c.cancelShredRequestsLocked(shredKey{
 		kind:  repairRequestWindowIndex,
@@ -857,19 +869,39 @@ func (c *repairClient) cancelSlotRequests(slot uint64) {
 		return
 	}
 	c.mu.Lock()
+	if c.bySlotTracked == len(c.inflight) && c.outstandingTracked == len(c.outstanding) {
+		slotKeys := c.bySlot[slot]
+		if len(slotKeys) > 0 {
+			for sk := range slotKeys {
+				c.cancelShredRequestsLocked(sk)
+			}
+			delete(c.bySlot, slot)
+		}
+		c.mu.Unlock()
+		return
+	}
 	for key, req := range c.outstanding {
 		if key.slot != slot {
 			continue
 		}
-		delete(c.outstanding, key)
+		c.deleteOutstandingLocked(key)
 		delete(c.byResponse, repairResponseKey{addr: req.addr, nonce: req.nonce})
 		c.notePeerInflightDoneLocked(req.addr)
 	}
 	for key := range c.inflight {
 		if key.slot == slot {
-			delete(c.inflight, key)
+			c.deleteInflightEntryLocked(key)
 		}
 	}
+	delete(c.bySlot, slot)
+	delete(c.outstandingBySlot, slot)
+	if len(c.inflight) == 0 {
+		c.bySlotTracked = 0
+	}
+	if len(c.outstanding) == 0 {
+		c.outstandingTracked = 0
+	}
+	c.inflightCount.Store(int64(len(c.inflight)))
 	c.mu.Unlock()
 }
 
@@ -892,11 +924,11 @@ func (c *repairClient) cancelShredRequestsLocked(sk shredKey) {
 		if !ok {
 			continue
 		}
-		delete(c.outstanding, key)
+		c.deleteOutstandingLocked(key)
 		delete(c.byResponse, repairResponseKey{addr: req.addr, nonce: req.nonce})
 		c.notePeerInflightDoneLocked(req.addr)
 	}
-	delete(c.inflight, sk)
+	c.deleteInflightEntryLocked(sk)
 }
 
 // accountingTimeout is how long an attempt stays matchable-as-timely (and,
@@ -955,6 +987,10 @@ func (c *repairClient) sendShredAttempt(conn *net.UDPConn, peers []gossip.Repair
 	}
 	attempt := uint8(0)
 	if inf := c.inflight[sk]; inf != nil {
+		if inf.nextAttempt == 255 {
+			c.mu.Unlock()
+			return false
+		}
 		attempt = inf.nextAttempt
 	}
 	key := repairRequestKey{kind: kind, slot: slot, index: index, attempt: attempt}
@@ -966,13 +1002,15 @@ func (c *repairClient) sendShredAttempt(conn *net.UDPConn, peers []gossip.Repair
 	// receive loop into kernel drops. The reserve is enough for coherence: a
 	// response for this attempt cannot arrive until after we WriteToUDP below,
 	// which is strictly after we register outstanding/byResponse.
-	c.addInflightLocked(sk, now)
+	reservedInf := c.addInflightLocked(sk, now)
 	c.notePeerSentLocked(addrKey)
 	c.mu.Unlock()
 
 	undoReserve := func() {
 		c.mu.Lock()
-		c.decInflightLocked(sk)
+		if c.inflight[sk] == reservedInf {
+			c.decInflightLocked(sk)
+		}
 		c.notePeerSendAbortedLocked(addrKey)
 		c.mu.Unlock()
 	}
@@ -996,13 +1034,20 @@ func (c *repairClient) sendShredAttempt(conn *net.UDPConn, peers []gossip.Repair
 
 	responseKey := repairResponseKey{addr: addrKey, nonce: nonce}
 	c.mu.Lock()
-	c.outstanding[key] = outstandingRepairRequest{
+	// If the shred or slot was satisfied/cancelled (or replaced) while signing
+	// Ed25519 off-lock, abort cleanly instead of inserting an orphaned entry.
+	if c.inflight[sk] != reservedInf {
+		c.notePeerSendAbortedLocked(addrKey)
+		c.mu.Unlock()
+		return false
+	}
+	c.putOutstandingLocked(key, outstandingRepairRequest{
 		key:       key,
 		nonce:     nonce,
 		addr:      addrKey,
 		sentAt:    now,
 		accountAt: now.Add(acct),
-	}
+	})
 	c.byResponse[responseKey] = key
 	c.mu.Unlock()
 
@@ -1015,10 +1060,12 @@ func (c *repairClient) sendShredAttempt(conn *net.UDPConn, peers []gossip.Repair
 	if _, err := conn.WriteToUDP(packet, peer.Addr); err != nil {
 		traceRepairSend(slot, index, kind, attempt, traceStart, false, traceBinding)
 		c.mu.Lock()
-		delete(c.outstanding, key)
-		delete(c.byResponse, responseKey)
-		c.decInflightLocked(sk)
-		c.notePeerSendAbortedLocked(addrKey)
+		if req, ok := c.outstanding[key]; ok && req.nonce == nonce && c.inflight[sk] == reservedInf {
+			c.deleteOutstandingLocked(key)
+			delete(c.byResponse, responseKey)
+			c.decInflightLocked(sk)
+			c.notePeerSendAbortedLocked(addrKey)
+		}
 		c.mu.Unlock()
 		c.errors.Add(1)
 		return false
@@ -1029,15 +1076,46 @@ func (c *repairClient) sendShredAttempt(conn *net.UDPConn, peers []gossip.Repair
 	return true
 }
 
-func (c *repairClient) addInflightLocked(sk shredKey, now time.Time) {
+func (c *repairClient) addInflightLocked(sk shredKey, now time.Time) *shredInflight {
 	inf := c.inflight[sk]
 	if inf == nil {
 		inf = &shredInflight{}
 		c.inflight[sk] = inf
+		if c.bySlot == nil {
+			c.bySlot = make(map[uint64]map[shredKey]struct{})
+		}
+		slotSet := c.bySlot[sk.slot]
+		if slotSet == nil {
+			slotSet = make(map[shredKey]struct{}, 8)
+			c.bySlot[sk.slot] = slotSet
+		}
+		slotSet[sk] = struct{}{}
+		c.bySlotTracked++
+		c.inflightCount.Store(int64(len(c.inflight)))
 	}
 	inf.concurrent++
 	inf.nextAttempt++
 	inf.lastSentAt = now
+	return inf
+}
+
+func (c *repairClient) deleteInflightEntryLocked(sk shredKey) {
+	if _, ok := c.inflight[sk]; !ok {
+		return
+	}
+	delete(c.inflight, sk)
+	if slotSet := c.bySlot[sk.slot]; slotSet != nil {
+		if _, present := slotSet[sk]; present {
+			delete(slotSet, sk)
+			if c.bySlotTracked > 0 {
+				c.bySlotTracked--
+			}
+			if len(slotSet) == 0 {
+				delete(c.bySlot, sk.slot)
+			}
+		}
+	}
+	c.inflightCount.Store(int64(len(c.inflight)))
 }
 
 // decInflightLocked drops one live attempt for a shred; the last one out
@@ -1051,7 +1129,7 @@ func (c *repairClient) decInflightLocked(sk shredKey) {
 		inf.concurrent--
 	}
 	if inf.concurrent == 0 {
-		delete(c.inflight, sk)
+		c.deleteInflightEntryLocked(sk)
 	}
 }
 
@@ -1140,6 +1218,19 @@ func (c *repairClient) nextPeerForRequestLocked(peers []gossip.RepairPeer, reque
 	// window, so the cap tracks the rate and the peer count rather than being
 	// a fixed number that throttles a small validator set.
 	cap := c.adaptivePerPeerCapLocked(len(peers))
+	// An attempt remains outstanding during its accounting grace period.
+	// Check only this shred's attempt IDs, even when the global queue is full.
+	var active [repairMaxAttemptsHeadEndgame]repairAddressKey
+	used := active[:0]
+	if inf := c.inflight[request]; inf != nil {
+		key := repairRequestKey{kind: request.kind, slot: request.slot, index: request.index}
+		for attempt := range int(inf.nextAttempt) {
+			key.attempt = uint8(attempt)
+			if req, ok := c.outstanding[key]; ok {
+				used = append(used, req.addr)
+			}
+		}
+	}
 	c.gateCursor++
 	// 3 of 4 requests (15 of 16 at the live tip) go to the quality-ranked
 	// responder set; every other one round-robins the FULL set so new or newly-caught-up peers keep being
@@ -1152,27 +1243,34 @@ func (c *repairClient) nextPeerForRequestLocked(peers []gossip.RepairPeer, reque
 		explore = liveTipExploreMod
 	}
 	if c.gateCursor%explore != 0 {
-		if peer, ok := c.pickHeadResponderLocked(peers, cap, request); ok {
+		if peer, ok := c.pickHeadResponderLocked(peers, cap, request, used); ok {
 			return peer, true
 		}
-		if peer, ok := c.pickResponderLocked(peers, cap); ok {
+		if peer, ok := c.pickResponderLocked(peers, cap, used); ok {
 			return peer, true
 		}
 	}
+	var fallback gossip.RepairPeer
 	for attempts := 0; attempts < len(peers); attempts++ {
 		c.exploreCursor++
 		peer := peers[int(c.exploreCursor%uint64(len(peers)))]
-		if peer.Addr == nil || peer.Addr.Port == 0 {
+		key, ok := repairAddressKeyFromUDP(peer.Addr)
+		if !ok {
 			continue
 		}
-		if key, ok := repairAddressKeyFromUDP(peer.Addr); ok {
-			if rec := c.perPeer[key]; rec != nil && rec.inflight >= cap {
-				continue
+		if rec := c.perPeer[key]; rec != nil && rec.inflight >= cap {
+			continue
+		}
+		if slices.Contains(used, key) {
+			if fallback.Addr == nil {
+				fallback = peer
 			}
+			continue
 		}
 		return peer, true
 	}
-	return gossip.RepairPeer{}, false
+	// Retrying a previous destination still helps if it is the only option.
+	return fallback, fallback.Addr != nil
 }
 
 // adaptivePerPeerCapLocked is each peer's fair share of the admission window
@@ -1199,7 +1297,7 @@ func (c *repairClient) adaptivePerPeerCapLocked(peerCount int) int {
 // start, or the whole set went quiet) — the caller falls back to the full
 // round-robin. The ranking is cached briefly: selection runs once per
 // request and must not rebuild-and-sort the set per call.
-func (c *repairClient) pickResponderLocked(peers []gossip.RepairPeer, cap int) (gossip.RepairPeer, bool) {
+func (c *repairClient) pickResponderLocked(peers []gossip.RepairPeer, cap int, used []repairAddressKey) (gossip.RepairPeer, bool) {
 	now := time.Now()
 	if now.Sub(c.rankedAt) > repairRankedRebuildTTL {
 		c.rebuildRankedLocked(peers, now)
@@ -1208,6 +1306,9 @@ func (c *repairClient) pickResponderLocked(peers []gossip.RepairPeer, cap int) (
 		c.rankedCursor++
 		peer := c.ranked[int(c.rankedCursor%uint64(len(c.ranked)))]
 		if key, ok := repairAddressKeyFromUDP(peer.Addr); ok {
+			if slices.Contains(used, key) {
+				continue
+			}
 			if rec := c.perPeer[key]; rec != nil && rec.inflight >= cap {
 				continue // saturated: give the slot to a peer that can use it
 			}
@@ -1342,6 +1443,32 @@ func (c *repairClient) notePeerTimeoutLocked(addr repairAddressKey) {
 // timeout exactly once here, the attempt moves to late-answer memory, and
 // its inflight slot is released. Retries happen in the scan while the
 // attempt is still alive; this is only the terminal "never answered" path.
+func (c *repairClient) putOutstandingLocked(key repairRequestKey, req outstandingRepairRequest) {
+	if _, existed := c.outstanding[key]; !existed {
+		if c.outstandingBySlot == nil {
+			c.outstandingBySlot = make(map[uint64]int)
+		}
+		c.outstandingBySlot[key.slot]++
+		c.outstandingTracked++
+	}
+	c.outstanding[key] = req
+}
+
+func (c *repairClient) deleteOutstandingLocked(key repairRequestKey) {
+	if _, existed := c.outstanding[key]; !existed {
+		return
+	}
+	delete(c.outstanding, key)
+	if c.outstandingTracked > 0 {
+		c.outstandingTracked--
+	}
+	if n := c.outstandingBySlot[key.slot]; n <= 1 {
+		delete(c.outstandingBySlot, key.slot)
+	} else {
+		c.outstandingBySlot[key.slot] = n - 1
+	}
+}
+
 func (c *repairClient) expireOutstanding(now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1350,7 +1477,7 @@ func (c *repairClient) expireOutstanding(now time.Time) {
 			continue
 		}
 		responseKey := repairResponseKey{addr: outstanding.addr, nonce: outstanding.nonce}
-		delete(c.outstanding, key)
+		c.deleteOutstandingLocked(key)
 		delete(c.byResponse, responseKey)
 		c.decInflightLocked(key.shred())
 		c.rememberExpiredLocked(responseKey, outstanding)
@@ -1486,6 +1613,9 @@ func (c *repairClient) outstandingForSlot(slot uint64) int {
 }
 
 func (c *repairClient) outstandingForSlotLocked(slot uint64) int {
+	if c.outstandingTracked == len(c.outstanding) {
+		return c.outstandingBySlot[slot]
+	}
 	n := 0
 	for key := range c.outstanding {
 		if key.slot == slot {

@@ -393,10 +393,9 @@ func TestDecodeEntriesUsesUpdateParentReplayBoundary(t *testing.T) {
 		slot:       101,
 		parentSlot: 99,
 		shredVer:   7,
-		shreds:     make(map[uint32]*Shred, len(nonFirstShreds)),
 	}
 	for _, shred := range nonFirstShreds {
-		state.shreds[shred.Index] = shred
+		state.shreds.set(shred.Index, shred)
 	}
 	_, err = state.block(headerParentID, true)
 	require.ErrorContains(t, err, "update-parent marker is not in the first slot of its leader window")

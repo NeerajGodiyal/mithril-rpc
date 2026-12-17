@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"net"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,11 +52,13 @@ func TestRepairScanFindsTipByDistance(t *testing.T) {
 // One FEC set of the newest slot, with a data and a coding shred held.
 func fillingSlot(a *SlotAssembler, slot uint64, at time.Time) *fecState {
 	fec := &fecState{
-		slot: slot, data: map[uint32]*Shred{0: {Slot: slot}}, coding: map[uint16]*Shred{0: {Slot: slot}},
+		slot:   slot,
 		layout: fecLayout{dataShreds: 32, codingShreds: 32}, haveLayout: true, lastTurbineAt: at,
 	}
+	fec.setData(0, &Shred{Slot: slot})
+	fec.setCoding(0, &Shred{Slot: slot})
 	a.slots[slot] = &slotState{
-		slot: slot, shreds: map[uint32]*Shred{0: {Slot: slot}}, fecSets: map[uint32]*fecState{0: fec},
+		slot: slot, shreds: newShredStoreFromMap(map[uint32]*Shred{0: {Slot: slot}}), fecSets: map[uint32]*fecState{0: fec},
 		firstShredAt: at, haveLast: true, lastIndex: 31,
 	}
 	a.maxObservedSlot = slot
@@ -174,14 +177,14 @@ func TestRepairScanStartMatchesFullScan(t *testing.T) {
 			for range rng.Intn(60) {
 				i := uint32(rng.Intn(n))
 				if rng.Intn(2) == 0 {
-					i = uint32(rng.Intn(len(s.shreds) + 1)) // fill from the start
+					i = uint32(rng.Intn(s.shreds.len() + 1)) // fill from the start
 				}
-				s.shreds[i] = &Shred{Slot: 7, Index: i}
+				s.shreds.set(i, &Shred{Slot: 7, Index: i})
 			}
 			fresh := newRepairSelectionSlot(7)
-			for i, sh := range s.shreds {
-				fresh.shreds[i] = sh
-			}
+			s.shreds.forEach(func(i uint32, sh *Shred) {
+				fresh.shreds.set(i, sh)
+			})
 			got, gotOK := s.repairRequest(64)
 			want, wantOK := fresh.repairRequest(64)
 			if gotOK != wantOK || !reflect.DeepEqual(got, want) {
@@ -202,11 +205,13 @@ func BenchmarkRepairScanAtTip(b *testing.B) {
 				s := newRepairSelectionSlot(slot)
 				for set := 0; set < data/32; set++ {
 					first := uint32(set * 32)
-					fec := &fecState{slot: slot, fecSetIndex: first, data: map[uint32]*Shred{}, coding: map[uint16]*Shred{0: {}}, layout: fecLayout{dataShreds: 32, codingShreds: 32}, haveLayout: true, lastTurbineAt: now}
+					fec := &fecState{slot: slot, fecSetIndex: first, layout: fecLayout{dataShreds: 32, codingShreds: 32}, haveLayout: true, lastTurbineAt: now}
+					fec.setCoding(0, &Shred{})
 					for i := first; i < first+32; i++ {
 						if (i*7)%25 != 0 { // 4% missing, spread over the sets
-							s.shreds[i] = &Shred{Slot: slot, Index: i}
-							fec.data[i] = s.shreds[i]
+							sh := &Shred{Slot: slot, Index: i}
+							s.shreds.set(i, sh)
+							fec.setData(i-first, sh)
 						}
 					}
 					s.fecSets[first] = fec
@@ -219,5 +224,77 @@ func BenchmarkRepairScanAtTip(b *testing.B) {
 				a.repairRequestsTiered(repairMaxSlotsPerScan, repairMaxMissingPerSlot, now.Add(time.Second), 900)
 			}
 		})
+	}
+}
+
+func TestTurbineSlotDropsConcurrentAndIncompletePreviousSlot(t *testing.T) {
+	before := KernelShredDrops()
+	var d socketDrops
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 200 {
+				d.observe(uint32(i + id))
+			}
+		}(g)
+	}
+	wg.Wait()
+	if got := KernelShredDrops() - before; got != 202 {
+		t.Fatalf("drop counter delta = %d, want 202 (concurrent out-of-order observations must not underflow)", got)
+	}
+
+	// Post-wrap stale pre-wrap observations (> last) must be rejected while
+	// genuine wraparounds and subsequent increments are counted once.
+	beforeWrap := KernelShredDrops()
+	var w socketDrops
+	w.observe(0xFFFFFFFC)
+	w.observe(4)          // wraparound: +8
+	w.observe(0xFFFFFFFE) // stale pre-wrap sample (> last): must be ignored
+	w.observe(2)          // stale post-wrap sample (< last): must be ignored
+	w.observe(6)          // +2
+	if got := KernelShredDrops() - beforeWrap; got != uint64(0xFFFFFFFC)+10 {
+		t.Fatalf("post-wrap drop delta = %#x, want %#x", got, uint64(0xFFFFFFFC)+10)
+	}
+
+	// Multi-goroutine wraparound stress test.
+	beforeConcWrap := KernelShredDrops()
+	var cw socketDrops
+	cw.observe(0xFFFFFFF0)
+	var wgWrap sync.WaitGroup
+	for g := range 4 {
+		wgWrap.Add(1)
+		go func(id int) {
+			defer wgWrap.Done()
+			for i := range 64 {
+				cw.observe(uint32(0xFFFFFFF0) + uint32(i+id))
+			}
+		}(g)
+	}
+	wgWrap.Wait()
+	if got := KernelShredDrops() - beforeConcWrap; got != uint64(0xFFFFFFF0)+66 {
+		t.Fatalf("concurrent wraparound drop delta = %#x, want %#x", got, uint64(0xFFFFFFF0)+66)
+	}
+
+	a := NewSlotAssembler()
+	if a.HasIncompletePreviousSlot(0) || a.HasIncompletePreviousSlot(100) {
+		t.Fatal("empty assembler must report false")
+	}
+	a.slots[99] = &slotState{
+		slot:   99,
+		shreds: newShredStoreFromMap(map[uint32]*Shred{0: {Slot: 99}}),
+	}
+	if !a.HasIncompletePreviousSlot(100) {
+		t.Fatal("incomplete previous slot missing tail shred should trigger wakeup")
+	}
+	a.slots[99].haveLast = true
+	if a.HasIncompletePreviousSlot(100) {
+		t.Fatal("previous slot with tail shred does not need tail wakeup")
+	}
+	a.slots[99].haveLast = false
+	a.slots[99].completing = true
+	if a.HasIncompletePreviousSlot(100) {
+		t.Fatal("completing previous slot must not trigger wakeup")
 	}
 }

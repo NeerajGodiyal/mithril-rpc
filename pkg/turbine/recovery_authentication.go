@@ -13,13 +13,41 @@ import (
 // Signature verification of received shreds is the ingress caller's contract;
 // Reed-Solomon reconstruction alone is never evidence of authenticity.
 func (a *SlotAssembler) authenticateRecoveredFEC(f *fecState, shards [][]byte, recovered []*Shred, scratch *fecRecoveryScratch) error {
-	// Agave takes its template from the highest-position received coding shred.
-	var code *Shred
-	for _, s := range f.coding {
-		if code == nil || s.Position > code.Position {
-			code = s
+	var highestCode *Shred
+	f.forEachCoding(func(_ uint16, s *Shred) {
+		if highestCode == nil || s.Position > highestCode.Position {
+			highestCode = s
 		}
+	})
+	encoder, err := a.fecEncoder(f.layout)
+	if err != nil {
+		return err
 	}
+	data := make([]*Shred, int(f.layout.dataShreds))
+	f.forEachData(func(idx uint32, s *Shred) {
+		if int(idx) < len(data) {
+			data[idx] = s
+		}
+	})
+	coding := make([]*Shred, int(f.layout.codingShreds))
+	f.forEachCoding(func(pos uint16, s *Shred) {
+		if int(pos) < len(coding) {
+			coding[pos] = s
+		}
+	})
+	return authenticateRecoveredFECJob(&fecRecoveryJob{
+		slot:        f.slot,
+		fecSetIndex: f.fecSetIndex,
+		layout:      f.layout,
+		data:        data,
+		coding:      coding,
+		highestCode: highestCode,
+		encoder:     encoder,
+	}, shards, recovered, scratch)
+}
+
+func authenticateRecoveredFECJob(job *fecRecoveryJob, shards [][]byte, recovered []*Shred, scratch *fecRecoveryScratch) error {
+	code := job.highestCode
 	if code == nil {
 		return fmt.Errorf("recover FEC: missing coding template")
 	}
@@ -31,30 +59,26 @@ func (a *SlotAssembler) authenticateRecoveredFEC(f *fecState, shards [][]byte, r
 		return fmt.Errorf("recover FEC: invalid coding index")
 	}
 	codeBase := code.Index - uint32(code.Position)
-	if uint64(codeBase)+uint64(f.layout.codingShreds)-1 > math.MaxUint32 {
+	if uint64(codeBase)+uint64(job.layout.codingShreds)-1 > math.MaxUint32 {
 		return fmt.Errorf("recover FEC: coding index overflow")
 	}
 	expected, err := code.MerkleRoot()
 	if err != nil {
 		return err
 	}
-	encoder, err := a.fecEncoder(f.layout)
-	if err != nil {
-		return err
-	}
 	// Present shards are read-only. Only absent coding shards remain after the
 	// caller's data recovery, so this also checks commitments to missing parity.
 	// The caller gave those entries scratch capacity, which Reconstruct fills.
-	if err = encoder.Reconstruct(shards); err != nil {
+	if err = job.encoder.Reconstruct(shards); err != nil {
 		return fmt.Errorf("recover FEC authentication: %w", err)
 	}
-	dataCount := int(f.layout.dataShreds)
+	dataCount := int(job.layout.dataShreds)
 	data := scratch.shredsByIndex(dataCount)
 	for _, s := range recovered {
 		// Chained root and retransmitter signature are outside the erasure region.
 		// Copy the template suffix now, then replace its proof after authenticating.
-		copy(s.Payload[shredSignatureSize+f.layout.shardSize:], code.Payload[codingHeaderSize+f.layout.shardSize:])
-		pos := s.Index - f.fecSetIndex
+		copy(s.Payload[shredSignatureSize+job.layout.shardSize:], code.Payload[codingHeaderSize+job.layout.shardSize:])
+		pos := s.Index - job.fecSetIndex
 		if pos >= uint32(dataCount) {
 			return fmt.Errorf("recover FEC: recovered data index %d outside set", s.Index)
 		}
@@ -64,13 +88,13 @@ func (a *SlotAssembler) authenticateRecoveredFEC(f *fecState, shards [][]byte, r
 	for i, shard := range shards {
 		var s *Shred
 		if i < dataCount {
-			s = f.data[uint32(i)]
+			s = job.data[i]
 			if s == nil {
 				s = data[i]
 			}
 		} else {
 			pos := uint16(i - dataCount)
-			s = f.coding[pos]
+			s = job.coding[pos]
 			if s == nil {
 				// Scratch copy used only to hash this leaf, then overwritten.
 				payload := scratch.codingPayload(code.Payload)
@@ -102,14 +126,14 @@ func (a *SlotAssembler) authenticateRecoveredFEC(f *fecState, shards [][]byte, r
 		}
 	}
 	if nodes[len(nodes)-1] != expected {
-		return fmt.Errorf("%w: recovered FEC Merkle root mismatch slot=%d fec_set=%d", ErrInvalidSignature, f.slot, f.fecSetIndex)
+		return fmt.Errorf("%w: recovered FEC Merkle root mismatch slot=%d fec_set=%d", ErrInvalidSignature, job.slot, job.fecSetIndex)
 	}
-	proofOffset := shredSignatureSize + f.layout.shardSize
+	proofOffset := shredSignatureSize + job.layout.shardSize
 	if chained {
 		proofOffset += merkleRootSize
 	}
 	for _, s := range recovered {
-		writeMerkleProof(s.Payload[proofOffset:], nodes, int(s.Index-f.fecSetIndex), len(shards))
+		writeMerkleProof(s.Payload[proofOffset:], nodes, int(s.Index-job.fecSetIndex), len(shards))
 	}
 	return nil
 }

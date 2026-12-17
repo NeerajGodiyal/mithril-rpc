@@ -61,7 +61,7 @@ func TestDecodeBlockSummarizesForPrefetch(t *testing.T) {
 		chainedRoot      = solana.Hash{5}
 		nextData, nextCo uint32
 	)
-	state := &slotState{slot: 100, parentSlot: 99, shredVer: 7, shreds: map[uint32]*Shred{}}
+	state := &slotState{slot: 100, parentSlot: 99, shredVer: 7}
 	for _, component := range buildAlpenglowSlot(t) {
 		packets, root, newData, newCode, err := gen.MakeShredsFromData(leader, component.payload, component.isLastInSlot, chainedRoot, nextData, nextCo)
 		require.NoError(t, err)
@@ -70,7 +70,7 @@ func TestDecodeBlockSummarizesForPrefetch(t *testing.T) {
 			shred, err := ParseShred(packet)
 			require.NoError(t, err)
 			if shred.Type == ShredTypeData {
-				state.shreds[shred.Index] = shred
+				state.shreds.set(shred.Index, shred)
 			}
 		}
 	}

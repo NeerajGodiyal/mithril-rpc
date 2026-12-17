@@ -512,7 +512,6 @@ func TestSlotStateDerivesAlpenglowBlockIDFromDoubleMerkleTree(t *testing.T) {
 		if state == nil {
 			state = &slotState{
 				slot:      shred.Slot,
-				shreds:    make(map[uint32]*Shred),
 				fecSets:   make(map[uint32]*fecState),
 				shredVer:  shred.Version,
 				lastIndex: ^uint32(0),
@@ -668,7 +667,7 @@ func TestSlotAssemblerRecoversMissingMerkleDataShredFromCodingShreds(t *testing.
 	if state == nil {
 		t.Fatalf("slot state missing for slot %d", missing.Slot)
 	}
-	recovered := state.shreds[missing.Index]
+	recovered := state.shreds.get(missing.Index)
 	if recovered == nil {
 		t.Fatalf("missing data shred index %d was not recovered", missing.Index)
 	}
@@ -833,7 +832,7 @@ func TestSlotAssemblerPriorityRepairBypassesLiveEdgeGrace(t *testing.T) {
 	assembler.maxObservedSlot = 220
 	assembler.slots[220] = &slotState{
 		slot:    220,
-		shreds:  map[uint32]*Shred{7: {Slot: 220, Type: ShredTypeData, Index: 7}},
+		shreds:  newShredStoreFromMap(map[uint32]*Shred{7: {Slot: 220, Type: ShredTypeData, Index: 7}}),
 		fecSets: make(map[uint32]*fecState),
 	}
 	assembler.PrioritizeRepairSlot(220)

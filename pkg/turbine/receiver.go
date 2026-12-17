@@ -83,10 +83,12 @@ type UDPReceiver struct {
 	lastDataSlot    atomic.Uint64
 	lastBlockSlot   atomic.Uint64
 
-	firstShredMu    sync.Mutex
-	firstShredSink  func(slot uint64)
-	firstShredSeen  map[uint64]struct{}
-	firstShredOrder []uint64
+	lastFirstShredSlot atomic.Uint64
+	firstShredMu       sync.Mutex
+	firstShredSink     func(slot uint64)
+	slotCompletedSink  func(slot, parent uint64)
+	firstShredSeen     map[uint64]struct{}
+	firstShredOrder    []uint64
 }
 
 const maxFirstShredNotifications = 8192
@@ -129,13 +131,16 @@ type ReceiverStats struct {
 	Retransmit      RetransmitStats
 }
 
-// Repair catchup is packet-processing heavy (wire decode, Merkle proof,
+// Shred ingress is packet-processing heavy (wire decode, Merkle proof,
 // occasional Ed25519, spool classification, FEC/block assembly). Multiple
-// readers on the dedicated repair socket keep the kernel queue draining while
-// one reader finishes a large block. net.UDPConn supports concurrent methods;
-// assembler, signature cache, repair client, and spool provide their own
-// synchronization.
-const turbineRepairReadWorkers = 4
+// readers on both the live and repair sockets keep the kernel queues draining
+// while one reader finishes a large block. net.UDPConn supports concurrent
+// methods; assembler, signature cache, repair client, and spool provide their
+// own synchronization.
+const (
+	turbineLiveReadWorkers   = 4
+	turbineRepairReadWorkers = 4
+)
 
 func NewUDPReceiver(addr string) *UDPReceiver {
 	return &UDPReceiver{
@@ -185,7 +190,27 @@ func (r *UDPReceiver) SetFirstShredSink(fn func(slot uint64)) {
 	r.firstShredMu.Unlock()
 }
 
+// SetSlotCompletedSink registers a callback fired immediately when a slot's
+// shreds finish assembling (before replay executes the block).
+func (r *UDPReceiver) SetSlotCompletedSink(fn func(slot, parent uint64)) {
+	r.firstShredMu.Lock()
+	r.slotCompletedSink = fn
+	r.firstShredMu.Unlock()
+}
+
+func (r *UDPReceiver) noteSlotCompleted(slot, parent uint64) {
+	r.firstShredMu.Lock()
+	sink := r.slotCompletedSink
+	r.firstShredMu.Unlock()
+	if sink != nil {
+		sink(slot, parent)
+	}
+}
+
 func (r *UDPReceiver) noteFirstShred(slot uint64) {
+	if slot != 0 && r.lastFirstShredSlot.Load() == slot {
+		return
+	}
 	r.firstShredMu.Lock()
 	if _, exists := r.firstShredSeen[slot]; exists {
 		r.firstShredMu.Unlock()
@@ -193,15 +218,24 @@ func (r *UDPReceiver) noteFirstShred(slot uint64) {
 	}
 	r.firstShredSeen[slot] = struct{}{}
 	r.firstShredOrder = append(r.firstShredOrder, slot)
-	for len(r.firstShredOrder) > maxFirstShredNotifications {
-		old := r.firstShredOrder[0]
-		r.firstShredOrder = r.firstShredOrder[1:]
-		delete(r.firstShredSeen, old)
+	if len(r.firstShredOrder) > maxFirstShredNotifications {
+		excess := len(r.firstShredOrder) - maxFirstShredNotifications
+		for i := 0; i < excess; i++ {
+			delete(r.firstShredSeen, r.firstShredOrder[i])
+		}
+		copy(r.firstShredOrder, r.firstShredOrder[excess:])
+		r.firstShredOrder = r.firstShredOrder[:maxFirstShredNotifications]
+	}
+	if slot != 0 {
+		r.lastFirstShredSlot.Store(slot)
 	}
 	sink := r.firstShredSink
 	r.firstShredMu.Unlock()
 	if sink != nil {
 		sink(slot)
+	}
+	if r.repairClient != nil && slot > 0 && r.assembler.HasIncompletePreviousSlot(slot) {
+		r.repairClient.wakePriority()
 	}
 }
 
@@ -753,13 +787,19 @@ func (r *UDPReceiver) Run(ctx context.Context) error {
 		}()
 	}
 
-	readers := 1
-	readErr := make(chan error, 1+turbineRepairReadWorkers)
-	go func() { readErr <- r.readPackets(runCtx, liveConn, false) }()
+	liveTelemetry := enableReceiveTelemetry(liveConn)
+	liveDrops := &socketDrops{}
+	readers := turbineLiveReadWorkers
+	readErr := make(chan error, turbineLiveReadWorkers+turbineRepairReadWorkers)
+	for i := 0; i < turbineLiveReadWorkers; i++ {
+		go func() { readErr <- r.readPackets(runCtx, liveConn, false, liveTelemetry, liveDrops) }()
+	}
 	if repairConn != nil {
+		repairTelemetry := enableReceiveTelemetry(repairConn)
+		repairDrops := &socketDrops{}
 		readers += turbineRepairReadWorkers
 		for i := 0; i < turbineRepairReadWorkers; i++ {
-			go func() { readErr <- r.readPackets(runCtx, repairConn, true) }()
+			go func() { readErr <- r.readPackets(runCtx, repairConn, true, repairTelemetry, repairDrops) }()
 		}
 	}
 	firstErr := <-readErr
@@ -798,12 +838,12 @@ func (r *UDPReceiver) Run(ctx context.Context) error {
 	return nil
 }
 
-func (r *UDPReceiver) readPackets(ctx context.Context, conn *net.UDPConn, onRepairSocket bool) error {
+func (r *UDPReceiver) readPacketsSingle(ctx context.Context, conn *net.UDPConn, onRepairSocket bool, telemetry bool, drops *socketDrops) error {
 	buf := make([]byte, packetDataSize)
 	// Kernel receive timestamps and socket drop counts ride in each packet's
 	// control data where the platform supports them (Linux); elsewhere the
 	// reader is the plain one.
-	if !enableReceiveTelemetry(conn) {
+	if !telemetry {
 		for {
 			n, addr, err := conn.ReadFromUDP(buf)
 			if err != nil {
@@ -818,7 +858,9 @@ func (r *UDPReceiver) readPackets(ctx context.Context, conn *net.UDPConn, onRepa
 		}
 	}
 	oob := make([]byte, receiveControlSize)
-	drops := &socketDrops{}
+	if drops == nil {
+		drops = &socketDrops{}
+	}
 	for {
 		n, oobn, _, addr, err := conn.ReadMsgUDP(buf, oob)
 		if err != nil {
@@ -844,11 +886,17 @@ func (r *UDPReceiver) processPacket(ctx context.Context, conn *net.UDPConn, pack
 // processPacketAt handles one packet; receivedNanos is the kernel's receive
 // time, zero when unknown.
 func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, packet []byte, addr *net.UDPAddr, onRepairSocket bool, receivedNanos int64) bool {
+	return r.processPacketAtWithUnix(ctx, conn, packet, addr, onRepairSocket, receivedNanos, 0)
+}
+
+func (r *UDPReceiver) processPacketAtWithUnix(ctx context.Context, conn *net.UDPConn, packet []byte, addr *net.UDPAddr, onRepairSocket bool, receivedNanos int64, batchUnix int64) bool {
 	r.packets.Add(1)
 	if onRepairSocket {
 		r.repairSocketPackets.Add(1)
 	}
-	r.lastPacketUnix.Store(time.Now().Unix())
+	if batchUnix == 0 {
+		r.lastPacketUnix.Store(time.Now().Unix())
+	}
 	if r.repairClient != nil && r.repairClient.handleRepairPing(conn, packet, addr) {
 		return true
 	}
@@ -941,34 +989,31 @@ func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, pa
 	}
 	r.noteFirstShred(shred.Slot)
 	r.slotResetMu.RLock()
-	if r.spool != nil {
-		// Write-through of every VERIFIED shred. AppendShred consumes packet
-		// synchronously and retains no reference, so the receive buffer can be
-		// reused immediately without an intermediate copy. Repaired shreds are
-		// included — a later slot reset re-hydrates from disk instead of
-		// re-fetching over the wire.
+	if r.spool != nil && r.skipAssemblyForSpool(shred.Slot) {
+		// Far-future slot during catchup: write directly to disk without in-RAM
+		// assembly. The hydrator streams it into RAM when replay approaches.
 		spooled := r.spool.AppendShred(shred, packet)
-		if r.skipAssemblyForSpool(shred.Slot) {
-			r.slotResetMu.RUnlock()
-			// Far-future slot during catchup: on disk is enough. The
-			// hydrator streams it into RAM when replay approaches. A repair
-			// delivery lands on disk and bypasses the assembler's useful
-			// counter, so count it as useful repair throughput here — else
-			// disk-bound catchup, where most repair goes straight to the
-			// spool, would read as ~zero useful/s while repair is in fact
-			// carrying the whole catchup.
-			if matchedRepair && spooled {
-				r.spooledRepairShreds.Add(1)
-			}
-			return true
+		r.slotResetMu.RUnlock()
+		if matchedRepair && spooled {
+			r.spooledRepairShreds.Add(1)
 		}
+		return true
 	}
 	work, err := r.assembler.addShredFromWithRoot(shred, matchedRepair, authenticatedRoot)
+	if err == nil && r.spool != nil {
+		// Write-through accepted shreds before enqueueing completion so
+		// finalizeCompletion cannot race spool.MarkComplete ahead of the final shred.
+		r.spool.AppendShred(shred, packet)
+	}
+	// Kick off off-lock entry decode & Ed25519 sigverify via a non-blocking send
+	// (safe under slotResetMu.RLock). If the completion queue is full,
+	// submitCompletion blocks after RUnlock.
+	enqueued := false
+	if work != nil && err == nil && r.completionPool != nil {
+		enqueued = r.completionPool.tryEnqueue(ctx, work, false)
+	}
 	r.slotResetMu.RUnlock()
 	if err != nil {
-		if errors.Is(err, ErrDuplicateShred) {
-			return true
-		}
 		r.assemblyErrors.Add(1)
 		select {
 		case r.errs <- err:
@@ -978,6 +1023,9 @@ func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, pa
 	}
 	if highestRepair {
 		r.repairClient.followupHighestResponse(conn, r.assembler, shred.Slot)
+	}
+	if enqueued {
+		return true
 	}
 	return r.submitCompletion(ctx, work, false)
 }
@@ -1041,6 +1089,11 @@ func (r *UDPReceiver) handleCompletionResult(ctx context.Context, result slotCom
 	if r.repairClient != nil {
 		r.repairClient.cancelSlotRequests(result.block.Slot)
 	}
+	parentSlot := result.block.SourceParentSlot
+	if parentSlot == 0 {
+		parentSlot = result.block.ParentSlot
+	}
+	r.noteSlotCompleted(result.block.Slot, parentSlot)
 	if result.hydrated {
 		r.hydratedFromDisk.Add(1)
 	}

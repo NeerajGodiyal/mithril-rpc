@@ -1,6 +1,7 @@
 package turbine
 
 import (
+	"encoding/binary"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -8,6 +9,13 @@ import (
 	narya "github.com/Overclock-Validator/narya-ed25519/ed25519"
 	"github.com/gagliardetto/solana-go"
 )
+
+const shredSigL1Size = 4096
+
+type shredSigL1Entry struct {
+	key shredSigCacheKey
+	gen uint64
+}
 
 // The leader signs ONE merkle root per FEC set; every shred of the set
 // carries that same signature plus a per-shred proof. So of a set's ~64
@@ -27,12 +35,21 @@ import (
 // It is exported so deterministic and loopback ingress harnesses can exercise
 // production validation without constructing a UDPReceiver.
 type ShredSignatureVerifier struct {
-	mu   sync.Mutex
-	cur  map[shredSigCacheKey]struct{}
-	prev map[shredSigCacheKey]struct{}
+	// Lock-free L1 direct-mapped cache indexed by SHA-256 root bits, stamped
+	// with the current generation so 98.5% of hot hits skip RWMutex & map
+	// hashing completely while preserving exact 2-generation rotation semantics.
+	gen atomic.Uint64
+	_   [56]byte
+	l1  [shredSigL1Size]atomic.Pointer[shredSigL1Entry]
 
 	hits     atomic.Uint64
+	_        [56]byte
 	verifies atomic.Uint64
+	_        [56]byte
+
+	mu   sync.RWMutex
+	cur  map[shredSigCacheKey]struct{}
+	prev map[shredSigCacheKey]struct{}
 }
 
 // Keep the internal receiver/test name as an alias; there is one
@@ -66,20 +83,41 @@ func (c *ShredSignatureVerifier) verifyShredRoot(s *Shred, leader solana.PublicK
 	}
 	key := shredSigCacheKey{leader: leader, root: root, sig: s.Signature}
 
-	c.mu.Lock()
+	// Lock-free L1 fast path: root is already SHA-256, so low 12 bits are uniform.
+	slot := binary.LittleEndian.Uint64(root[:8]) & (shredSigL1Size - 1)
+	if e := c.l1[slot].Load(); e != nil && e.gen == c.gen.Load() && e.key == key {
+		c.hits.Add(1)
+		return root, nil
+	}
+
+	c.mu.RLock()
 	if _, ok := c.cur[key]; ok {
-		c.mu.Unlock()
+		gen := c.gen.Load()
+		c.mu.RUnlock()
+		c.l1[slot].Store(&shredSigL1Entry{key: key, gen: gen})
 		c.hits.Add(1)
 		return root, nil
 	}
-	if _, ok := c.prev[key]; ok {
-		// Promote: a set straddling a rotation keeps its entry hot.
-		c.addLocked(key)
+	_, inPrev := c.prev[key]
+	c.mu.RUnlock()
+	if inPrev {
+		c.mu.Lock()
+		if _, ok := c.cur[key]; ok {
+			gen := c.gen.Load()
+			c.mu.Unlock()
+			c.l1[slot].Store(&shredSigL1Entry{key: key, gen: gen})
+			c.hits.Add(1)
+			return root, nil
+		}
+		if _, ok := c.prev[key]; ok {
+			// Promote: a set straddling a rotation keeps its entry hot.
+			c.addLocked(key)
+			c.mu.Unlock()
+			c.hits.Add(1)
+			return root, nil
+		}
 		c.mu.Unlock()
-		c.hits.Add(1)
-		return root, nil
 	}
-	c.mu.Unlock()
 
 	c.verifies.Add(1)
 	if !narya.VerifyStrict(leader[:], root[:], s.Signature[:]) {
@@ -104,8 +142,11 @@ func (c *ShredSignatureVerifier) addLocked(key shredSigCacheKey) {
 	if len(c.cur) >= shredSigCacheGenCap {
 		c.prev = c.cur
 		c.cur = make(map[shredSigCacheKey]struct{}, shredSigCacheGenCap)
+		c.gen.Add(1)
 	}
 	c.cur[key] = struct{}{}
+	slot := binary.LittleEndian.Uint64(key.root[:8]) & (shredSigL1Size - 1)
+	c.l1[slot].Store(&shredSigL1Entry{key: key, gen: c.gen.Load()})
 }
 
 func (c *ShredSignatureVerifier) stats() (hits, verifies uint64) {

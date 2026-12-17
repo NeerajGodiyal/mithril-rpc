@@ -62,7 +62,7 @@ func (bs *BlockSource) TurbineShredObservation(slot uint64) (dataShreds, repaire
 }
 
 func (bs *BlockSource) prioritizeTurbineRepairRange(start, end uint64) {
-	if bs.sourceType != BlockSourceTurbine || !bs.turbineAlpenglowBlockIDHints || start == 0 {
+	if bs.sourceType != BlockSourceTurbine || start == 0 {
 		return
 	}
 	if end < start {
@@ -348,6 +348,7 @@ func (bs *BlockSource) runTurbineStream() {
 		receiver.SetLeaderForSlot(bs.leaderForSlot)
 		receiver.SetShredVersion(bs.turbineShredVersion)
 		receiver.SetFirstShredSink(bs.alpenglowFirstShredSink)
+		receiver.SetSlotCompletedSink(bs.slotCompletedSink)
 		if bs.shredSpoolDir != "" {
 			if spool, serr := turbine.OpenShredSpool(bs.shredSpoolDir, shredSpoolMaxBytes); serr != nil {
 				mlog.Log.Warnf("shred spool disabled (%s): %v", bs.shredSpoolDir, serr)

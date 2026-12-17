@@ -31,13 +31,35 @@ func SetStreamRefsHook(fn func(slot uint64, refs *StreamAccountRefs)) {
 // SummarizeAccountRefs copies the account references of txs (see
 // StreamAccountRefs). Callers must own txs while it runs.
 func SummarizeAccountRefs(txs []*solana.Transaction) *StreamAccountRefs {
-	n := 0
+	var nKeys, nProgs, nLookups, nIdxBytes int
 	for _, tx := range txs {
-		if tx != nil {
-			n += len(tx.Message.AccountKeys)
+		if tx == nil {
+			continue
+		}
+		nKeys += len(tx.Message.AccountKeys)
+		nProgs += len(tx.Message.Instructions)
+		if tx.Message.GetVersion() == solana.MessageVersionV0 {
+			for i := range tx.Message.AddressTableLookups {
+				lookup := &tx.Message.AddressTableLookups[i]
+				nLookups++
+				nIdxBytes += len(lookup.WritableIndexes) + len(lookup.ReadonlyIndexes)
+			}
 		}
 	}
-	refs := &StreamAccountRefs{Keys: make([]solana.PublicKey, 0, n)}
+	refs := &StreamAccountRefs{
+		Keys: make([]solana.PublicKey, 0, nKeys),
+	}
+	if nProgs > 0 {
+		refs.Programs = make([]solana.PublicKey, 0, nProgs)
+	}
+	var idxSlab []uint8
+	if nLookups > 0 {
+		refs.Tables = make([]solana.PublicKey, 0, nLookups)
+		refs.Lookups = make([]StreamLookup, 0, nLookups)
+		if nIdxBytes > 0 {
+			idxSlab = make([]uint8, 0, nIdxBytes)
+		}
+	}
 	for _, tx := range txs {
 		if tx == nil {
 			continue
@@ -54,9 +76,15 @@ func SummarizeAccountRefs(txs []*solana.Transaction) *StreamAccountRefs {
 		}
 		for i := range tx.Message.AddressTableLookups {
 			lookup := &tx.Message.AddressTableLookups[i]
-			indexes := make([]uint8, 0, len(lookup.WritableIndexes)+len(lookup.ReadonlyIndexes))
-			indexes = append(indexes, lookup.WritableIndexes...)
-			indexes = append(indexes, lookup.ReadonlyIndexes...)
+			var indexes []uint8
+			if len(lookup.WritableIndexes)+len(lookup.ReadonlyIndexes) > 0 {
+				base := len(idxSlab)
+				idxSlab = append(idxSlab, lookup.WritableIndexes...)
+				idxSlab = append(idxSlab, lookup.ReadonlyIndexes...)
+				indexes = idxSlab[base:len(idxSlab):len(idxSlab)]
+			} else {
+				indexes = []uint8{}
+			}
 			refs.Lookups = append(refs.Lookups, StreamLookup{Table: len(refs.Tables), Indexes: indexes})
 			refs.Tables = append(refs.Tables, lookup.AccountKey)
 		}

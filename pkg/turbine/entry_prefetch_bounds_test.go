@@ -37,7 +37,7 @@ func TestEntryPrefetchByteBoundsFallBackToCompleteVerification(t *testing.T) {
 				a.mu.Lock()
 				defer a.mu.Unlock()
 				f := a.slots[slot].prefetch
-				return f != nil && !f.queued && len(f.batches) == 0
+				return f != nil && f.queued == 0 && f.running == 0 && len(f.batches) == 0
 			}, 3*time.Second, time.Millisecond)
 			if mode == "oversized_component" {
 				a.mu.Lock()
@@ -83,7 +83,7 @@ func TestEntryPrefetchRetriesByteBudgetOnRelease(t *testing.T) {
 				a.mu.Lock()
 				defer a.mu.Unlock()
 				f := a.slots[400].prefetch
-				return f != nil && f.budgetBlocked && !f.queued
+				return f != nil && f.budgetBlocked && f.queued == 0 && f.running == 0
 			}, 3*time.Second, time.Millisecond)
 			if cancelWaiting {
 				a.ResetSlot(400)

@@ -49,7 +49,7 @@ func TestRetentionSweepReleasesCompletingProtectionAtFixedEdge(t *testing.T) {
 		t.Run(outcome, func(t *testing.T) {
 			a := NewSlotAssembler()
 			a.maxObservedSlot = 10000
-			s := &slotState{slot: 1000, parentSlot: 999, completing: true, shreds: map[uint32]*Shred{0: {}}}
+			s := &slotState{slot: 1000, parentSlot: 999, completing: true, shreds: newShredStoreFromMap(map[uint32]*Shred{0: {}})}
 			a.slots[s.slot] = s
 			a.SetKnownAlpenglowBlockID(999, solana.Hash{1})
 			a.SetKnownAlpenglowBlockID(1000, solana.Hash{2})
