@@ -27,6 +27,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
 	"github.com/Overclock-Validator/mithril/pkg/arena"
+	"github.com/Overclock-Validator/mithril/pkg/bankview"
 	"github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/blockprod"
 	"github.com/Overclock-Validator/mithril/pkg/blockprod/scheduler"
@@ -35,6 +36,8 @@ import (
 	consensusengine "github.com/Overclock-Validator/mithril/pkg/consensus"
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
 	"github.com/Overclock-Validator/mithril/pkg/features"
+	"github.com/Overclock-Validator/mithril/pkg/feed"
+	feedgrpc "github.com/Overclock-Validator/mithril/pkg/feed/grpc"
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/gossip"
 	"github.com/Overclock-Validator/mithril/pkg/history"
@@ -60,6 +63,7 @@ import (
 	solana "github.com/gagliardetto/solana-go"
 	solrpc "github.com/gagliardetto/solana-go/rpc"
 	"github.com/mr-tron/base58"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cobra"
 	"k8s.io/klog/v2"
 )
@@ -2838,6 +2842,8 @@ postBootstrap:
 		}
 	}
 
+	openAccountHistory(accountsDb, accountsPath)
+
 	// The Alpenglow observer is forkchoice authority in both consensus modes.
 	var consensusEngine *consensusengine.AlpenglowObserverEngine
 	alpenglowEpochSchedule := epochScheduleFromState(mithrilState)
@@ -2873,6 +2879,18 @@ postBootstrap:
 	if err := replay.LoadInitialEpochStakesCache(mithrilState, resumeState, replayStartEpoch, snapshotEpoch); err != nil {
 		klog.Fatalf("load Alpenglow epoch stakes before Votor startup: %v", err)
 	}
+	// Ensure initial leader schedule is populated before opening the gRPC update
+	// feed so persisted history replay can immediately configure leaders.
+	if _, ok := global.LeaderForSlot(uint64(startSlot)); !ok {
+		if _, lerr := replay.PrepareLeaderScheduleLocal(replayStartEpoch, alpenglowEpochSchedule, ""); lerr != nil {
+			mlog.Log.Debugf("initial leader schedule prebuild for epoch %d deferred: %v", replayStartEpoch, lerr)
+		}
+	}
+	feedRuntime, err := startNodeFeedWithHistory(ctx, rpcServer, loadFeedConfig(), accountsDb, mithrilState)
+	if err != nil {
+		klog.Fatalf("unable to start update feed: %v", err)
+	}
+	defer feedRuntime.Close()
 	// Publish the lookup and cached VAT/rank sets before opening the QUIC
 	// listener. Otherwise an admitted validator is briefly indistinguishable
 	// from an unstaked TLS peer and every startup connection is rejected.
@@ -3345,6 +3363,11 @@ postBootstrap:
 	}
 
 	mlog.Log.Infof("Done replaying, closing DB")
+	if replayCommandError(result) == nil {
+		feedRuntime.CloseGraceful(5 * time.Second)
+	} else {
+		feedRuntime.Close()
+	}
 	rpcJoined, rpcCloseErr := stopNodeOptionalRPC(rpcServer, historySession, historyStore, resultSession)
 	if !rpcJoined {
 		klog.Fatalf("optional RPC shutdown did not join all users; databases left open until process exit: %v", rpcCloseErr)
@@ -5135,4 +5158,258 @@ func openAccountHistory(accountsDb *accountsdb.AccountsDb, accountsPath string) 
 	} else {
 		mlog.Log.Infof("account history: recording into %s from the next fold", dir)
 	}
+}
+
+type nodeFeedRuntime struct {
+	hub           *feed.Hub
+	bankViews     *bankview.Publisher
+	srv           *feedgrpc.Server
+	promCollector prometheus.Collector
+	modCancel     context.CancelFunc
+	moduleWait    func()
+	closeOnce     sync.Once
+}
+
+func (r *nodeFeedRuntime) Close() {
+	r.closeInternal(0)
+}
+
+func (r *nodeFeedRuntime) CloseGraceful(timeout time.Duration) {
+	r.closeInternal(timeout)
+}
+
+func (r *nodeFeedRuntime) closeInternal(drainTimeout time.Duration) {
+	if r == nil {
+		return
+	}
+	r.closeOnce.Do(func() {
+		if r.promCollector != nil {
+			prometheus.DefaultRegisterer.Unregister(r.promCollector)
+		}
+		hubDrain := drainTimeout
+		if drainTimeout > 0 && r.srv != nil {
+			// Reserve part of the graceful shutdown budget for gRPC HTTP/2 flush
+			// so one stalled subscriber cannot starve healthy streams.
+			hubDrain = drainTimeout * 2 / 3
+			if hubDrain < 100*time.Millisecond {
+				hubDrain = drainTimeout
+			}
+		}
+		drainHub := func() {
+			replay.AttachFeedBankViewListener(r.bankViews, nil)
+			replay.SetFeedHub(nil)
+			replay.SetFeedBankViews(nil)
+			if r.hub != nil {
+				if hubDrain > 0 {
+					r.hub.CloseGraceful(hubDrain)
+				} else {
+					r.hub.Close()
+				}
+			}
+		}
+		if r.srv != nil {
+			if drainTimeout > 0 {
+				r.srv.StopGraceful(drainTimeout, drainHub)
+			} else {
+				r.srv.Stop()
+				drainHub()
+			}
+		} else {
+			drainHub()
+		}
+		if r.modCancel != nil {
+			r.modCancel()
+		}
+		if r.moduleWait != nil {
+			r.moduleWait()
+		}
+	})
+}
+
+func loadFeedConfig() config.FeedConfig {
+	return config.FeedConfig{
+		Enabled:              config.GetBool("feed.enabled"),
+		GrpcListen:           config.GetString("feed.grpc_listen"),
+		TokenFile:            config.GetString("feed.token_file"),
+		TLSCertFile:          config.GetString("feed.tls_cert_file"),
+		TLSKeyFile:           config.GetString("feed.tls_key_file"),
+		Modules:              config.GetStringSlice("feed.modules"),
+		MaxSubscribers:       config.GetInt("feed.max_subscribers"),
+		MaxConnections:       config.GetInt("feed.max_connections"),
+		MaxKeysPerSubscriber: config.GetInt("feed.max_keys_per_subscriber"),
+		MaxUnionKeys:         config.GetInt("feed.max_union_keys"),
+		AllowAllTransactions: config.GetBool("feed.allow_all_transactions"),
+		AllowAllAccounts:     config.GetBool("feed.allow_all_accounts"),
+		CaptureQueueBlocks:   config.GetInt("feed.capture_queue_blocks"),
+		SubscriberQueueMB:    config.GetInt("feed.subscriber_queue_mb"),
+		ResumeSlots:          config.GetInt("feed.resume_slots"),
+		ResumeMB:             config.GetInt("feed.resume_mb"),
+		ResumeGrace:          config.GetString("feed.resume_grace"),
+		MaxBankCaptureMB:     config.GetInt("feed.max_bank_capture_mb"),
+		MaxRecvMsgMB:         config.GetInt("feed.max_recv_msg_mb"),
+		MaxSendMsgMB:         config.GetInt("feed.max_send_msg_mb"),
+		FullTxMetadata:       config.GetBool("feed.full_tx_metadata"),
+		StreamIntraSlot:      config.GetBool("feed.stream_intra_slot"),
+		HistoryResume:        config.GetBool("feed.history_resume"),
+	}
+}
+
+func startNodeFeed(ctx context.Context, rpcServer *rpcserver.RpcServer, cfg config.FeedConfig) (*nodeFeedRuntime, error) {
+	return startNodeFeedWithHistory(ctx, rpcServer, cfg, nil, nil)
+}
+
+func validateFeedConfig(cfg config.FeedConfig) (time.Duration, error) {
+	if cfg.MaxSubscribers < 0 || cfg.MaxConnections < 0 || cfg.MaxKeysPerSubscriber < 0 || cfg.MaxUnionKeys < 0 ||
+		cfg.CaptureQueueBlocks < 0 || cfg.SubscriberQueueMB < 0 || cfg.ResumeSlots < 0 ||
+		cfg.ResumeMB < 0 || cfg.MaxBankCaptureMB < 0 || cfg.MaxRecvMsgMB < 0 || cfg.MaxSendMsgMB < 0 {
+		return 0, fmt.Errorf("feed numeric config values must be non-negative")
+	}
+	if cfg.CaptureQueueBlocks > 65536 {
+		return 0, fmt.Errorf("feed.capture_queue_blocks (%d) exceeds maximum 65536", cfg.CaptureQueueBlocks)
+	}
+	if cfg.MaxRecvMsgMB > 1024 {
+		return 0, fmt.Errorf("feed.max_recv_msg_mb (%d) exceeds maximum 1024", cfg.MaxRecvMsgMB)
+	}
+	if cfg.MaxSendMsgMB > 1024 {
+		return 0, fmt.Errorf("feed.max_send_msg_mb (%d) exceeds maximum 1024", cfg.MaxSendMsgMB)
+	}
+	var resumeGrace time.Duration
+	rawGrace := strings.TrimSpace(cfg.ResumeGrace)
+	if rawGrace != "" {
+		d, err := time.ParseDuration(rawGrace)
+		if err != nil {
+			return 0, fmt.Errorf("invalid feed.resume_grace %q: %w", cfg.ResumeGrace, err)
+		}
+		if d < 0 {
+			return 0, fmt.Errorf("feed.resume_grace (%s) must be >= 0", d)
+		}
+		if d == 0 {
+			// Pass negative sentinel so feed.Config.normalized disables grace leases
+			// instead of falling back to the 2m default.
+			resumeGrace = -1
+		} else {
+			resumeGrace = d
+		}
+	}
+	return resumeGrace, nil
+}
+
+func startNodeFeedWithHistory(ctx context.Context, rpcServer *rpcserver.RpcServer, cfg config.FeedConfig, db *accountsdb.AccountsDb, st *state.MithrilState) (*nodeFeedRuntime, error) {
+	if !cfg.Enabled {
+		return nil, nil
+	}
+	resumeGrace, err := validateFeedConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	hubCfg := feed.Config{
+		Enabled:              true,
+		GRPCListen:           cfg.GrpcListen,
+		TokenFile:            cfg.TokenFile,
+		Modules:              cfg.Modules,
+		MaxSubscribers:       cfg.MaxSubscribers,
+		MaxKeysPerSubscriber: cfg.MaxKeysPerSubscriber,
+		MaxUnionKeys:         cfg.MaxUnionKeys,
+		AllowAllTransactions: cfg.AllowAllTransactions,
+		AllowAllAccounts:     cfg.AllowAllAccounts,
+		CaptureQueueBlocks:   cfg.CaptureQueueBlocks,
+		SubscriberQueueMB:    cfg.SubscriberQueueMB,
+		ResumeSlots:          cfg.ResumeSlots,
+		ResumeMB:             cfg.ResumeMB,
+		ResumeGrace:          resumeGrace,
+		MaxBankCaptureMB:     cfg.MaxBankCaptureMB,
+		FullTxMetadata:       cfg.FullTxMetadata,
+		StreamIntraSlot:      cfg.StreamIntraSlot,
+		HistoryResume:        cfg.HistoryResume,
+	}
+	hub := feed.NewHub(hubCfg)
+
+	var bv *bankview.Publisher
+	if rpcServer != nil {
+		bv = rpcServer.BankViews()
+	}
+	if bv == nil {
+		bv = &bankview.Publisher{}
+		replay.SetFeedBankViews(bv)
+	}
+	replay.AttachFeedBankViewListener(bv, hub)
+	replay.SetFeedHub(hub)
+	attachNodeFeedHistory(&nodeFeedRuntime{hub: hub}, db, st)
+
+	var srv *feedgrpc.Server
+	if strings.TrimSpace(cfg.GrpcListen) != "" {
+		srv, err = feedgrpc.NewServer(hub, bv, feedgrpc.Config{
+			Listen:         cfg.GrpcListen,
+			TokenFile:      cfg.TokenFile,
+			TLSCertFile:    cfg.TLSCertFile,
+			TLSKeyFile:     cfg.TLSKeyFile,
+			MaxConnections: cfg.MaxConnections,
+			MaxRecvMsgMB:   cfg.MaxRecvMsgMB,
+			MaxSendMsgMB:   cfg.MaxSendMsgMB,
+			Version:        getVersion(),
+		})
+		if err != nil {
+			(&nodeFeedRuntime{hub: hub, bankViews: bv}).Close()
+			return nil, err
+		}
+	}
+	// Decouple module context from the node signal ctx so clean SIGINT/SIGTERM
+	// lets CloseGraceful drain in-flight batches before modCancel() stops modules.
+	modCtx, modCancel := context.WithCancel(context.Background())
+	moduleWait, err := feed.RunModulesWithWait(modCtx, hub, cfg.Modules)
+	if err != nil {
+		modCancel()
+		(&nodeFeedRuntime{hub: hub, bankViews: bv, srv: srv}).Close()
+		return nil, err
+	}
+	if srv != nil {
+		srv.Start()
+		mlog.Log.Infof("Started private update feed gRPC server on %s", srv.Addr())
+	} else {
+		mlog.Log.Infof("Started in-node update feed hub without gRPC listener (modules=%v)", cfg.Modules)
+	}
+	promCollector := feed.NewPrometheusCollector(hub)
+	if err := prometheus.DefaultRegisterer.Register(promCollector); err != nil {
+		mlog.Log.Warnf("failed to register feed prometheus collector: %v", err)
+		promCollector = nil
+	}
+	return &nodeFeedRuntime{hub: hub, bankViews: bv, srv: srv, promCollector: promCollector, modCancel: modCancel, moduleWait: moduleWait}, nil
+}
+
+func attachNodeFeedHistory(rt *nodeFeedRuntime, db *accountsdb.AccountsDb, st *state.MithrilState) {
+	if rt == nil || rt.hub == nil || !rt.hub.Config().HistoryResume || db == nil {
+		return
+	}
+	if db.History() == nil {
+		mlog.Log.Debugf("feed.history_resume is enabled but account history is inactive (requires rpc.account_history = true)")
+		return
+	}
+	blockWorkers := config.GetInt("rpc.block_replay_workers")
+	if blockWorkers <= 0 {
+		blockWorkers = 1
+	}
+	if blockWorkers > 64 {
+		blockWorkers = 64
+	}
+	conc := config.GetInt("rpc.concurrent_replays")
+	if conc <= 0 {
+		conc = 2
+	}
+	if conc > 64 {
+		conc = 64
+	}
+	q := &replay.CheckpointQuerier{
+		DB:                db,
+		Persisted:         st,
+		ShredDir:          catchupShredSpoolDir(),
+		BlockDir:          turbine.BlockRetentionDir(),
+		ArchiveDir:        turbine.BlockArchiveDir(),
+		Workers:           1,
+		BlockWorkers:      blockWorkers,
+		ConcurrentReplays: conc,
+		NoHints:           !replay.ReplayHintsEnabled(),
+	}
+	rt.hub.SetHistoryProvider(replay.NewFeedHistoryProvider(rt.hub, q))
+	mlog.Log.Infof("Attached persisted history provider to update feed")
 }

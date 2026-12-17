@@ -1128,3 +1128,37 @@ name = "mithril"
     # The verifier's own RPC request budget (it never shares the block-fetch
     # budget). 8 rps is ~3x steady-state block production.
     max_rps = 8
+
+# ============================================================================
+# [feed] - Bounded In-Node Update Feed & Private Yellowstone gRPC Adapter
+# ============================================================================
+#
+# When enabled = false (default), replay allocates nothing and emits no feed
+# events. When enabled = true, non-loopback TCP listeners require token_file
+# (0600/0400) for constant-time x-token authentication. Prefer unix:// sockets
+# or 127.0.0.1 for local subscribers.
+
+[feed]
+    enabled = false
+    grpc_listen = "127.0.0.1:10000"  # TCP host:port or unix:///path/to/0700-dir/feed.sock (empty = module-only)
+    token_file = ""                  # required on non-loopback TCP (0600/0400, auto hot-reloads via SIGHUP or 5s poll)
+    tls_cert_file = ""               # optional native TLS 1.2+ PEM cert (auto hot-reloads via SIGHUP or 5s poll)
+    tls_key_file = ""                # optional native TLS 1.2+ PEM key (0600/0400, must be paired with tls_cert_file)
+    modules = []                     # in-process feed module names (built with -tags=modules)
+    max_subscribers = 16
+    max_keys_per_subscriber = 10000
+    max_union_keys = 100000
+    allow_all_transactions = false
+    allow_all_accounts = false
+    capture_queue_blocks = 64        # max 65536
+    subscriber_queue_mb = 64
+    resume_slots = 512
+    resume_mb = 1024
+    resume_grace = "2m"              # "0s" disables reconnect grace leases
+    max_bank_capture_mb = 128
+    max_recv_msg_mb = 4              # max 1024
+    max_send_msg_mb = 64             # max 1024
+    full_tx_metadata = true
+    stream_intra_slot = false
+    history_resume = true            # persisted from_slot resume also requires rpc.account_history = true and storage.block_retention_slots > 0
+
