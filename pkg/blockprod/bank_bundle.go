@@ -94,7 +94,11 @@ func (b *WorkingBank) ForgeBundle(in BundleInput) BundleResult {
 	if err := replay.PrepareLeaderTransactionParents(b.slotCtx, outputs...); err != nil {
 		return BundleResult{Result: ForgeDroppedExecution, Index: -1, Err: err}
 	}
-	if err := replay.ApplySuccessfulTransactions(b.slotCtx, outputs); err != nil {
+	execTxs := make([]*solana.Transaction, len(p.candidates))
+	for i := range p.candidates {
+		execTxs[i] = p.candidates[i].execTx
+	}
+	if err := replay.ApplySuccessfulTransactionsWithFeed(b.slotCtx, len(b.forgedTxs), execTxs, outputs); err != nil {
 		return BundleResult{Result: ForgeDroppedExecution, Index: -1, Err: err}
 	}
 	committed = true

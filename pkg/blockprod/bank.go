@@ -107,6 +107,9 @@ func NewWorkingBank(cfg BankConfig) *WorkingBank {
 		borrowedAccounts: arena.New[sealevel.BorrowedAccount](64),
 	}
 	bank.tpuAllowed.Store(!cfg.TPUGated)
+	if cfg.SlotCtx != nil {
+		replay.OpenProducerFeedCapture(cfg.SlotCtx, cfg.SlotCtx.ParentSlot)
+	}
 	return bank
 }
 
@@ -446,13 +449,13 @@ func (b *WorkingBank) forgeTransaction(tx *solana.Transaction, wireSize int, pre
 		return ForgeDroppedExecution, costmodel.ExceedNone
 	}
 	if output.ProcessingResult.TransactionError != nil {
-		feeInfo, err := replay.ApplyFailedTransaction(b.slotCtx, execTx, output)
+		feeInfo, err := replay.ApplyFailedTransactionWithFeed(b.slotCtx, len(b.forgedTxs), execTx, output, true)
 		if err != nil {
 			return ForgeDroppedExecution, costmodel.ExceedNone
 		}
 		output.FeeInfo = feeInfo
 	} else {
-		if err := replay.ApplySuccessfulTransaction(b.slotCtx, output); err != nil {
+		if err := replay.ApplySuccessfulTransactionWithFeed(b.slotCtx, len(b.forgedTxs), execTx, output); err != nil {
 			return ForgeDroppedExecution, costmodel.ExceedNone
 		}
 	}
@@ -610,6 +613,7 @@ func (b *WorkingBank) Close() {
 	b.mu.Lock()
 	b.accepting = false
 	b.entries.dropReservation()
+	replay.DiscardProducerFeedCapture(b.slotCtx)
 	b.mu.Unlock()
 }
 

@@ -246,13 +246,19 @@ func (b *WorkingBank) CommitBundle(e *ExecutedBundle) BundleResult {
 		return BundleResult{Result: ForgeDroppedExecution, Index: -1, Err: err}
 	}
 	if !p.revertProtected && e.outputs[0].ProcessingResult.TransactionError != nil {
-		feeInfo, err := replay.ApplyFailedTransaction(b.slotCtx, p.candidates[0].execTx, e.outputs[0])
+		feeInfo, err := replay.ApplyFailedTransactionWithFeed(b.slotCtx, len(b.forgedTxs), p.candidates[0].execTx, e.outputs[0], true)
 		if err != nil {
 			return BundleResult{Result: ForgeDroppedExecution, Index: 0, Err: err}
 		}
 		e.outputs[0].FeeInfo = feeInfo
-	} else if err := replay.ApplySuccessfulTransactions(b.slotCtx, e.outputs); err != nil {
-		return BundleResult{Result: ForgeDroppedExecution, Index: -1, Err: err}
+	} else {
+		execTxs := make([]*solana.Transaction, len(p.candidates))
+		for i := range p.candidates {
+			execTxs[i] = p.candidates[i].execTx
+		}
+		if err := replay.ApplySuccessfulTransactionsWithFeed(b.slotCtx, len(b.forgedTxs), execTxs, e.outputs); err != nil {
+			return BundleResult{Result: ForgeDroppedExecution, Index: -1, Err: err}
+		}
 	}
 	committed = true
 	b.recordForgedLocked(p.txs, p.candidates, e.outputs, e.actual)
