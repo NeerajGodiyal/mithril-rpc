@@ -57,6 +57,9 @@ func isProgramID(tx *solana.Transaction, key solana.PublicKey) bool {
 // isSimpleVoteTransaction matches Agave: a legacy message with at most two
 // signatures and a single vote program instruction.
 func isSimpleVoteTransaction(tx *solana.Transaction) bool {
+	if tx == nil {
+		return false
+	}
 	msg := &tx.Message
 	if len(tx.Signatures) >= 3 || msg.GetVersion() != solana.MessageVersionLegacy || len(msg.Instructions) != 1 {
 		return false

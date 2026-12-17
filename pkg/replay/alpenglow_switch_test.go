@@ -6,9 +6,11 @@ import (
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
+	"github.com/Overclock-Validator/mithril/pkg/bankview"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/blockstream"
 	consensusengine "github.com/Overclock-Validator/mithril/pkg/consensus"
+	"github.com/Overclock-Validator/mithril/pkg/feed"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -508,4 +510,57 @@ func TestSwitchPeekDoesNotConsumeDecision(t *testing.T) {
 	require.Equal(t, first, s.peek(executed, 100, 101))
 	require.Equal(t, first, s.sweep(executed, 100, 101), "replay still receives the switch")
 	require.Nil(t, s.sweep(executed, 100, 101), "normal sweep still consumes its gate")
+}
+
+func TestAlpenglowSwitchAbandonsFeedAndBankViewsBeforeReplacement(t *testing.T) {
+	hub, bv := installTestFeedHub(t)
+
+	sub, err := hub.Subscribe(context.Background(), "switch-sub", feed.Options{Level: bankview.Processed}, map[string]feed.Filter{
+		"s": {Slots: true},
+	})
+	require.NoError(t, err)
+	defer sub.Close()
+
+	// Publish executed slot 101 with Gen1 and register switch metadata in sweeper.
+	gen1 := feed.BankID{Slot: 101, Gen: 1001}
+	v1 := &bankview.View{Slot: 101, ParentSlot: 100, Blockhash: swHash(1)}
+	bv.PublishProcessed(v1)
+	hub.PublishBank(&feed.CapturedBank{
+		Bank:       gen1,
+		Parent:     100,
+		BlockID:    swHash(1),
+		HasBlockID: true,
+		Union:      hub.UnionFilter(),
+	})
+	b1 := drainBatches(t, sub.C(), 1)[0]
+	assert.Equal(t, feed.SlotProcessed, b1.Slot.Status)
+	assert.Equal(t, gen1, b1.Bank)
+
+	// Sibling certificate mismatch triggers switch at slot 101:
+	// bankViews.Abandon notifies AttachFeedBankViewListener -> SlotDead(gen1) BEFORE Gen2 replacement.
+	q := &fakeChainQuery{certified: map[uint64]alpenglow.BlockID{101: {Slot: 101, Hash: swHash(9)}}, skipped: map[uint64]bool{}, version: 1}
+	s := newTestSweeper(q)
+	sw := s.sweep(map[uint64]solana.Hash{101: swHash(1)}, 100, 101)
+	require.NotNil(t, sw)
+
+	bv.Abandon(sw.Slot)
+	bDead := drainBatches(t, sub.C(), 1)[0]
+	assert.Equal(t, feed.SlotDead, bDead.Slot.Status)
+	assert.Equal(t, gen1, bDead.Bank)
+
+	// Re-execute slot 101 with replacement Gen2.
+	gen2 := feed.BankID{Slot: 101, Gen: 1002}
+	v2 := &bankview.View{Slot: 101, ParentSlot: 100, Blockhash: swHash(9)}
+	bv.PublishProcessed(v2)
+	hub.PublishBank(&feed.CapturedBank{
+		Bank:       gen2,
+		Parent:     100,
+		BlockID:    swHash(9),
+		HasBlockID: true,
+		Union:      hub.UnionFilter(),
+	})
+	b2 := drainBatches(t, sub.C(), 1)[0]
+	assert.Equal(t, feed.SlotProcessed, b2.Slot.Status)
+	assert.Equal(t, gen2, b2.Bank)
+	assert.NotEqual(t, b1.Bank.Gen, b2.Bank.Gen)
 }

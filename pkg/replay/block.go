@@ -392,6 +392,7 @@ func resolveAddrTableLookups(accountsDb blockAccountSource, block *b.Block, slot
 		if tx.Message.GetVersion() != solana.MessageVersionV0 || tx.Message.AddressTableLookups.NumLookups() == 0 {
 			continue
 		}
+		var writable, readonly solana.PublicKeySlice
 		for i := range tx.Message.AddressTableLookups {
 			lookup := &tx.Message.AddressTableLookups[i]
 			txErr := tableErrs[lookup.AccountKey]
@@ -401,14 +402,17 @@ func resolveAddrTableLookups(accountsDb blockAccountSource, block *b.Block, slot
 			if txErr != nil {
 				return fmt.Errorf("resolve address table lookups for transaction %d: %w", idx, txErr.InstructionError)
 			}
+			tbl := tables[lookup.AccountKey]
+			for _, wi := range lookup.WritableIndexes {
+				writable = append(writable, tbl[wi])
+			}
+			for _, ri := range lookup.ReadonlyIndexes {
+				readonly = append(readonly, tbl[ri])
+			}
 		}
-		err := tx.Message.SetAddressTables(tables)
-		if err != nil {
-			return err
-		}
-
-		err = tx.Message.ResolveLookups()
-		if err != nil {
+		// ResolveLookupsWith avoids pinning the entire block-wide `tables` map
+		// inside every retained v0 tx.Message (which otherwise leaks 1-2 MiB/block).
+		if err := tx.Message.ResolveLookupsWith(writable, readonly); err != nil {
 			return err
 		}
 	}
@@ -1717,13 +1721,16 @@ func configureBlockFromParent(block *b.Block,
 		if epochSchedule.GetEpoch(block.Slot) == lastSlotCtx.Epoch {
 			var hasLeader bool
 			block.Leader, hasLeader = global.LeaderForSlot(block.Slot)
-			if !hasLeader {
-				panic(fmt.Sprintf("couldn't find leader for slot %d at epoch boundary", block.Slot))
+			if !hasLeader && !publishGlobal {
+				if _, prepErr := PrepareLeaderScheduleLocal(epochSchedule.GetEpoch(block.Slot), epochSchedule, ""); prepErr == nil {
+					block.Leader, hasLeader = global.LeaderForSlot(block.Slot)
+				}
 			}
-			var exists bool
-			block.Leader, exists = global.LeaderForSlot(block.Slot)
-			if !exists {
-				return fmt.Errorf("unable to find leader for slot %d", block.Slot)
+			if !hasLeader {
+				if !publishGlobal {
+					return fmt.Errorf("unable to find leader for slot %d", block.Slot)
+				}
+				panic(fmt.Sprintf("couldn't find leader for slot %d at epoch boundary", block.Slot))
 			}
 		}
 	}
@@ -2217,9 +2224,13 @@ func ReplayBlocks(
 	if source, ok := rpcServer.(bankViewSource); ok {
 		bankViews = source.BankViews()
 	}
+	if bankViews == nil && feedHub.Load() != nil {
+		bankViews = feedBankViews.Load()
+	}
 	if bankViews != nil {
 		defer bankViews.Reset(nil) // recovery may rewind durable state under old views
 	}
+	feedCaptures.reset()
 	feeRecorder, _ := rpcServer.(prioritizationFeeRecorder)
 	if feeRecorder != nil && !feeRecorder.PrioritizationFeesEnabled() {
 		feeRecorder = nil
@@ -2561,9 +2572,25 @@ func ReplayBlocks(
 		mlog.Log.Warnf("alpenglow evidence loaded: slot %d requires exact finality match before promotion", ev.Slot)
 	}
 	// Alpenglow delegated finality: an unstaked observer can't receive Votor certs,
-	// so finality is attested by the RPC's finalized commitment (polled + throttled).
-	var delegatedFinalizedSlot uint64
-	var delegatedFinalizedAt time.Time
+	// so finality is attested asynchronously by RPC WebSocket push + verified HTTP
+	// getLatestBlockhash(confirmed) fallback.
+	var delegatedWatcher *delegatedFinalityWatcher
+	var lastDelegatedConfirmed uint64
+	if DelegatedFinalityEnabled && rpcc != nil {
+		var onConfirmed func(uint64, solana.Hash)
+		if bankViews != nil || FeedHub() != nil {
+			onConfirmed = func(slot uint64, blockhash solana.Hash) {
+				if bankViews != nil {
+					bankViews.MarkNotarizedByBlockhash(slot, blockhash)
+				}
+				if hub := FeedHub(); hub != nil {
+					hub.MarkConfirmed(slot, blockhash)
+				}
+			}
+		}
+		delegatedWatcher = newDelegatedFinalityWatcher(ctx, rpcc, rpcBackups, onConfirmed)
+		defer delegatedWatcher.Close()
+	}
 
 	// unrootedTailState holds the in-RAM speculative state — the working set plus
 	// its per-slot undo journal. It buffers replayed slots and folds them to disk
@@ -3086,6 +3113,20 @@ func ReplayBlocks(
 			opts.AlpenglowFooterCertSink = func(raw []byte) { ingestAlpenglowFooterCertificate(consensusEngine, raw) }
 		}
 	}
+	if useTurbine {
+		if hub := FeedHub(); hub != nil {
+			prevFirstShred := opts.AlpenglowFirstShredSink
+			opts.AlpenglowFirstShredSink = func(slot uint64) {
+				if prevFirstShred != nil {
+					prevFirstShred(slot)
+				}
+				hub.MarkFirstShred(slot)
+			}
+			opts.SlotCompletedSink = func(slot, parent uint64) {
+				hub.MarkSlotCompleted(slot, parent)
+			}
+		}
+	}
 	if resumeState != nil && resumeState.HasParentAlpenglowBlockID {
 		opts.InitialAlpenglowBlockID = resumeState.ParentAlpenglowBlockID
 		opts.HasInitialAlpenglowBlockID = true
@@ -3393,6 +3434,8 @@ func ReplayBlocks(
 		}
 		if bankViews != nil {
 			bankViews.Abandon(sw.Slot) // the overlay suffix is already evicted
+		} else if hub := feedHub.Load(); hub != nil {
+			hub.Abandon(sw.Slot, "fork switch")
 		}
 		if rpcIndex != nil {
 			rpcIndex.Abandon(sw.Slot)
@@ -3434,23 +3477,23 @@ func ReplayBlocks(
 			onStreamOpen = prefetcher.Started
 		}
 		streamer = newStreamingExecutor(streamingDeps{
-			onOpen:              onStreamOpen,
-			acctsDb:             acctsDb,
-			feed:                blockStream,
-			epochSchedule:       epochSchedule,
-			txParallelism:       txParallelism,
-			dbgOpts:             dbgOpts,
-			persistedHashes:     persistedHashes,
-			tail:                unrootedTailState,
-			transactionStatuses: transactionStatuses,
-			transactionHistory:  transactionHistory,
-			transactionResults:  transactionResults,
-			alpenglowClock:      true,
-			lastSlotCtx:         func() *sealevel.SlotCtx { return lastSlotCtx },
-			frontier:            func() uint64 { return replayFrontier },
-			frontierMark:        func() streamingFrontierMark { return frontierMark },
-			currentFeatures:     func() *features.Features { return replayCtx.CurrentFeatures },
-			currentEpoch:        func() uint64 { return currentEpoch },
+			onOpen:               onStreamOpen,
+			acctsDb:              acctsDb,
+			feed:                 blockStream,
+			epochSchedule:        epochSchedule,
+			txParallelism:        txParallelism,
+			dbgOpts:              dbgOpts,
+			persistedHashes:      persistedHashes,
+			tail:                 unrootedTailState,
+			transactionStatuses:  transactionStatuses,
+			transactionHistory:   transactionHistory,
+			transactionResults:   transactionResults,
+			alpenglowClockActive: func() bool { return alpenglowClockFeatureActive(replayCtx.CurrentFeatures) },
+			lastSlotCtx:          func() *sealevel.SlotCtx { return lastSlotCtx },
+			frontier:             func() uint64 { return replayFrontier },
+			frontierMark:         func() streamingFrontierMark { return frontierMark },
+			currentFeatures:      func() *features.Features { return replayCtx.CurrentFeatures },
+			currentEpoch:         func() uint64 { return currentEpoch },
 			rewardsInFlight: func() bool {
 				return partitionedRewardsInfo != nil && partitionedRewardsInfo.NumRewardPartitionsRemaining > 0
 			},
@@ -3803,17 +3846,18 @@ func ReplayBlocks(
 			}
 			if certOk {
 				rooted, ok = certRooted, true
-			} else if DelegatedFinalityEnabled && rpcc != nil {
-				if time.Since(delegatedFinalizedAt) > 2*time.Second {
-					// Record the attempt time regardless of outcome, so an RPC
-					// outage doesn't re-issue a blocking poll on every block.
-					delegatedFinalizedAt = time.Now()
-					if fin, err := rpcc.GetSlotWithTimeoutAndCommitment(15*time.Second, rpc.CommitmentFinalized); err == nil {
-						delegatedFinalizedSlot = fin
-					}
+			} else if delegatedWatcher != nil {
+				if fin := delegatedWatcher.Finalized(); fin > 0 {
+					rooted, ok = fin, true
 				}
-				if delegatedFinalizedSlot > 0 {
-					rooted, ok = delegatedFinalizedSlot, true
+				if conf, bh := delegatedWatcher.ConfirmedWithHash(); conf > lastDelegatedConfirmed && bh != (solana.Hash{}) {
+					lastDelegatedConfirmed = conf
+					if bankViews != nil {
+						bankViews.MarkNotarizedByBlockhash(conf, bh)
+					}
+					if hub := FeedHub(); hub != nil {
+						hub.MarkConfirmed(conf, bh)
+					}
 				}
 			}
 			if ok && rooted > lastRootedWatermark {
@@ -4207,6 +4251,9 @@ func ReplayBlocks(
 			// A consensus fault the certificate raised stops replay before the
 			// bank is published anywhere.
 			if err == nil && checkFoldSafetyAndDivergence() {
+				if fc := feedCaptures.take(lastSlotCtx); fc != nil {
+					fc.discardStreaming("fold safety or divergence halt")
+				}
 				global.ClearPendingStakePubkeys()
 				break
 			}
@@ -4215,6 +4262,9 @@ func ReplayBlocks(
 			recordProcessBlockUnstaged(processBlockEnd.Sub(processBlockStart), block.Slot)
 		}
 		if err != nil {
+			if fc := feedCaptures.take(lastSlotCtx); fc != nil {
+				fc.discardStreaming("block replay error")
+			}
 			// A footer mismatch in a block with early executions switches
 			// work-ahead off and becomes a re-replay request (work_ahead_guard.go).
 			err = workAheadFooterShutoff(err)
@@ -4227,6 +4277,9 @@ func ReplayBlocks(
 		if historyPublisher != nil {
 			if historyBlock := blockForHistory(block, historyParentBlockhash); historyBlock != nil {
 				if err := historyPublisher.RecordBlockHistory(historyBlock); err != nil {
+					if fc := feedCaptures.take(lastSlotCtx); fc != nil {
+						fc.discardStreaming("block history record failed")
+					}
 					result.Error = fmt.Errorf("record block history at slot %d: %w", block.Slot, err)
 					mlog.Log.Errorf("%v", result.Error)
 					break
@@ -4235,6 +4288,9 @@ func ReplayBlocks(
 		}
 		if rewardPublisher != nil {
 			if err := rewardPublisher.RecordEpochRewards(block); err != nil {
+				if fc := feedCaptures.take(lastSlotCtx); fc != nil {
+					fc.discardStreaming("epoch rewards record failed")
+				}
 				result.Error = fmt.Errorf("record epoch rewards for slot %d: %w", block.Slot, err)
 				break
 			}
@@ -4287,11 +4343,13 @@ func ReplayBlocks(
 				feeRecorder.RecordPrioritizationFees(block.Slot, block.Features, txs)
 			}
 		}
-		if bankViews != nil && lastSlotCtx != nil {
-			bankViews.PublishProcessed(newBankView(block, lastSlotCtx, global.TransactionCount()))
+		fc := feedCaptures.take(lastSlotCtx)
+		var publishedView *bankview.View
+		if lastSlotCtx != nil && (bankViews != nil || fc != nil) {
+			publishedView = newBankView(block, lastSlotCtx, global.TransactionCount())
 		}
-		if trailingVerifier != nil {
-			trailingVerifier.Record(buildSlotDigest(block))
+		if bankViews != nil && lastSlotCtx != nil {
+			bankViews.PublishProcessed(publishedView)
 		}
 		if block.Slot > highestExecutedSlot {
 			highestExecutedSlot = block.Slot // bounds the promotion-gate walk (shared fold path)
@@ -4312,10 +4370,38 @@ func ReplayBlocks(
 				Source:   blockStream.GetFetchStats().CurrentSource,
 				At:       time.Now(),
 			}); err != nil {
+				if fc != nil {
+					fc.discardStreaming("consensus engine rejected replay result")
+				}
 				result.Error = fmt.Errorf("consensus engine rejected replay result %d: %w", block.Slot, err)
 				mlog.Log.Errorf("%v", result.Error)
 				break
 			}
+		}
+		if bankViews != nil && delegatedWatcher != nil {
+			if bh, ok := delegatedWatcher.ConfirmedHashForSlot(block.Slot); ok && bh == solana.Hash(block.Blockhash) {
+				if block.Slot > lastDelegatedConfirmed {
+					lastDelegatedConfirmed = block.Slot
+				}
+				bankViews.MarkNotarizedByBlockhash(block.Slot, bh)
+			}
+		}
+		if fc != nil {
+			fc.captureClockTime(lastSlotCtx)
+			if sealed := fc.seal(block, publishedView); sealed != nil {
+				fc.hub.PublishBank(sealed)
+				if delegatedWatcher != nil {
+					if bh, ok := delegatedWatcher.ConfirmedHashForSlot(block.Slot); ok && bh == solana.Hash(block.Blockhash) {
+						if block.Slot > lastDelegatedConfirmed {
+							lastDelegatedConfirmed = block.Slot
+						}
+						fc.hub.MarkConfirmed(block.Slot, bh)
+					}
+				}
+			}
+		}
+		if trailingVerifier != nil {
+			trailingVerifier.Record(buildSlotDigest(block))
 		}
 		transactionHistory.acceptBlock(block)
 		if err := transactionResults.acceptBlock(block); err != nil {
@@ -5376,7 +5462,7 @@ func validatePreConsensusTransactionStatuses(
 // sequentialTxLoop executes the block one transaction at a time. It records
 // what each transaction consumed in txComputeUnitsConsumed, which has one
 // element per block transaction.
-func sequentialTxLoop(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, block *b.Block, executionPlan blockTransactionExecutionPlan, txComputeUnitsConsumed []uint64, dbgOpts *DebugOptions, shouldVerifySignatures bool, metadata *transactionMetadataGroup, results transactionResultGroup) (fees.TxFeeInfoAccumulator, uint64, error) {
+func sequentialTxLoop(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, block *b.Block, executionPlan blockTransactionExecutionPlan, txComputeUnitsConsumed []uint64, dbgOpts *DebugOptions, shouldVerifySignatures bool, metadata *transactionMetadataGroup, results transactionResultGroup, feedCap *feedBlockCapture) (fees.TxFeeInfoAccumulator, uint64, error) {
 	var txFeeAccumulator fees.TxFeeInfoAccumulator
 	var totalComputeUnitsConsumed uint64
 	// process & execute each transaction in turn
@@ -5388,7 +5474,7 @@ func sequentialTxLoop(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, bl
 		if block.TxMetas != nil {
 			txMeta = block.TxMetas[idx]
 		}
-		txFeeInfo, computeUnitsConsumed, txErr := processTransactionWithResult(slotCtx, sigverifyWg, tx, txMeta, dbgOpts, nil, shouldVerifySignatures, nil, nil, metadata.transaction(idx), results.transaction(idx))
+		txFeeInfo, computeUnitsConsumed, txErr := processTransactionWithResultAndFeed(slotCtx, sigverifyWg, tx, txMeta, dbgOpts, nil, shouldVerifySignatures, nil, nil, metadata.transaction(idx), results.transaction(idx), feedCap.txSlot(idx))
 		txComputeUnitsConsumed[idx] = computeUnitsConsumed
 		totalComputeUnitsConsumed += computeUnitsConsumed
 
@@ -5519,6 +5605,7 @@ func parallelTxLoop(
 	shouldVerifySignatures bool,
 	metadata *transactionMetadataGroup,
 	results transactionResultGroup,
+	feedCap *feedBlockCapture,
 ) (fees.TxFeeInfoAccumulator, uint64, error) {
 	var txFeeAccumulator fees.TxFeeInfoAccumulator
 	txFeeInfos := make([]*fees.TxFeeInfo, len(block.Transactions))
@@ -5542,6 +5629,27 @@ func parallelTxLoop(
 			// Every transaction must execute in order to be captured, so an
 			// early execution could never be adopted.
 			workAhead = nil
+		}
+		if feedCap != nil {
+			feedCap.setDirectMappingFrozen(slotCtx)
+		}
+		if workAhead != nil && feedCap != nil {
+			if feedCap.fullTxMeta {
+				workAhead.setFullMeta(func(idx int) bool {
+					return feedCap.txSlot(idx).wantsFullMeta()
+				})
+				workAhead.setLogSlab(func(idx int) *sealevel.LogSlab {
+					return feedCap.txSlot(idx).logSlab()
+				})
+			}
+			if feedCap.union.HasTxInterest() {
+				workAhead.setWantPreBalances(func(idx int) bool {
+					return feedCap.txSlot(idx).wantsPreBalancesForTx(block.Transactions[idx])
+				})
+				workAhead.setPreBalancesBuf(func(idx, n int) []uint64 {
+					return feedCap.txSlot(idx).allocBalancePair(n)
+				})
+			}
 		}
 		var onSend func(int)
 		if trace != nil {
@@ -5573,11 +5681,11 @@ func parallelTxLoop(
 				shadow.ready(idx)
 			}
 			executed, release := workAhead.claim(idx)
-			if metadata.transaction(idx) != nil {
+			if metadata.transaction(idx) != nil || (feedCap.txSlot(idx).wantsFullMeta() && executed != nil && !executed.CapturedFullMeta) {
 				executed = nil // a captured transaction executes here, not early
 			}
 			execStart := time.Now()
-			txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = processTransactionWithResult(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, borrowedAccountArena(block, int(worker)), shouldVerifySignatures, executed, timings.at(worker), metadata.transaction(idx), results.transaction(idx))
+			txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = processTransactionWithResultAndFeed(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, borrowedAccountArena(block, int(worker)), shouldVerifySignatures, executed, timings.at(worker), metadata.transaction(idx), results.transaction(idx), feedCap.txSlot(idx))
 			execElapsed := time.Since(execStart)
 			release()
 			if writableBefore != nil {
@@ -5694,7 +5802,7 @@ func parallelTxLoop(
 					if int(idx) < len(block.TxMetas) {
 						txMeta = block.TxMetas[idx]
 					}
-					txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = processTransactionWithResult(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, borrowedAccountArena(block, int(workerIdx)), shouldVerifySignatures, nil, nil, metadata.transaction(int(idx)), results.transaction(int(idx)))
+					txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = processTransactionWithResultAndFeed(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, borrowedAccountArena(block, int(workerIdx)), shouldVerifySignatures, nil, nil, metadata.transaction(int(idx)), results.transaction(int(idx)), feedCap.txSlot(int(idx)))
 					txErr := errs[idx]
 					if txMeta != nil && txErr == nil && txMeta.Err != nil {
 						mlog.Log.Errorf("[run:%s] DIVERGENCE in slot %d: tx %s succeeded locally but failed onchain: %+v",
@@ -5863,6 +5971,24 @@ func processBlockWithResults(
 	metadata *blockMetadataCapture,
 	results *blockResultCapture,
 ) (*sealevel.SlotCtx, error) {
+	return processBlockWithAll(acctsDb, block, epochSchedule, txParallelism, dbgOpts, persistedHashes, tail, transactionStatuses, alpenglowClock, parentBankSysvars, metadata, results, nil)
+}
+
+func processBlockWithAll(
+	acctsDb *accountsdb.AccountsDb,
+	block *b.Block,
+	epochSchedule *sealevel.SysvarEpochSchedule,
+	txParallelism int,
+	dbgOpts *DebugOptions,
+	persistedHashes *persistedTracker,
+	tail unrootedState,
+	transactionStatuses *TransactionStatusCache,
+	alpenglowClock bool,
+	parentBankSysvars *sealevel.BankSysvars,
+	metadata *blockMetadataCapture,
+	results *blockResultCapture,
+	privateFeed *feedBlockCapture,
+) (*sealevel.SlotCtx, error) {
 	if metadata != nil {
 		// A fresh capture for this attempt, with the session's watch set kept.
 		*metadata = blockMetadataCapture{watch: metadata.watch}
@@ -5903,6 +6029,11 @@ func processBlockWithResults(
 	exec := newBlockExecution(acctsDb, block, epochSchedule, txParallelism, dbgOpts, persistedHashes, tail, transactionStatuses, alpenglowClock, parentBankSysvars)
 	exec.metadata = metadata
 	exec.results = results
+	if privateFeed != nil {
+		exec.feedCapture = privateFeed
+	} else if !block.PrivateReplay {
+		exec.feedCapture = openFeedBlockCapture(block.Slot, block.ParentSlot, len(block.Transactions))
+	}
 	defer exec.close()
 	exec.setReplayStage("parameter_arena")
 	if !block.PrivateReplay {
@@ -5976,12 +6107,16 @@ func processBlockWithResults(
 	shouldVerifySignatures := !block.TransactionSignaturesVerified()
 	txComputeUnitsConsumed := make([]uint64, len(block.Transactions))
 	groupMetadata := metadata.beginGroup(slotCtx, block.Transactions, txParallelism)
+	feedMeta := exec.feedCapture.beginMetadataGroup(slotCtx, block.Transactions, 0)
+	if exec.feedCapture != nil {
+		exec.feedCapture.setDirectMappingFrozen(slotCtx)
+	}
 	groupResults := results.beginGroup(len(block.Transactions))
 	var txLoopErr error
 	if txParallelism > 0 {
-		txFeeAccumulator, totalComputeUnitsConsumed, txLoopErr = parallelTxLoop(slotCtx, &exec.sigverifyWg, planner, block, executionPlan, txComputeUnitsConsumed, txParallelism, dbgOpts, shouldVerifySignatures, groupMetadata, groupResults)
+		txFeeAccumulator, totalComputeUnitsConsumed, txLoopErr = parallelTxLoop(slotCtx, &exec.sigverifyWg, planner, block, executionPlan, txComputeUnitsConsumed, txParallelism, dbgOpts, shouldVerifySignatures, groupMetadata, groupResults, exec.feedCapture)
 	} else {
-		txFeeAccumulator, totalComputeUnitsConsumed, txLoopErr = sequentialTxLoop(slotCtx, &exec.sigverifyWg, block, executionPlan, txComputeUnitsConsumed, dbgOpts, shouldVerifySignatures, groupMetadata, groupResults)
+		txFeeAccumulator, totalComputeUnitsConsumed, txLoopErr = sequentialTxLoop(slotCtx, &exec.sigverifyWg, block, executionPlan, txComputeUnitsConsumed, dbgOpts, shouldVerifySignatures, groupMetadata, groupResults, exec.feedCapture)
 	}
 	txLoopRegion.End()
 	if !block.PrivateReplay {
@@ -5992,6 +6127,7 @@ func processBlockWithResults(
 		return nil, fmt.Errorf("execute transactions for slot %d: %w", block.Slot, txLoopErr)
 	}
 	metadata.finishGroup(groupMetadata)
+	exec.feedCapture.finishMetadataGroup(feedMeta, 0, len(block.Transactions))
 	slotCtx.TotalComputeUnitsConsumed = totalComputeUnitsConsumed
 	if cone != nil {
 		cone.loopTime = time.Since(start)

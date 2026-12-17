@@ -214,6 +214,9 @@ func CommitLeaderSlot(in CommitLeaderInput) (*sealevel.SlotCtx, error) {
 	timings.FinalizeSysvars = time.Since(phaseStartedAt)
 	phaseStartedAt = time.Now()
 	writable, modified := compileLeaderAccounts(slotCtx, block, rentAccts)
+	if fc := producerFeedCaptures.get(slotCtx); fc != nil {
+		fc.recordBankEndAccounts(modified)
+	}
 	timings.CompileAccounts = time.Since(phaseStartedAt)
 	phaseStartedAt = time.Now()
 	if err := ensureParentAccountsForModified(slotCtx, modified); err != nil {

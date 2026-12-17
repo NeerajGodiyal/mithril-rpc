@@ -46,7 +46,7 @@ var directStateReads = map[string]string{
 	"replay/accounts.go loadAndValidateTxAcctsSimd186 GetAccountFromAccountsDb":                      "2 parent",
 	"replay/accounts.go programDataLen GetAccountDataLenFromAccountsDb":                              "1 parent",
 	"replay/accounts.go programDataLen ParentAccountReadOnly":                                        "1 parent",
-	"replay/transaction.go handleFailedTxWithTimings GetAccountFromAccountsDb":                       "1 commit",
+	"replay/transaction.go handleFailedTxWithFeed GetAccountFromAccountsDb":                          "1 commit",
 	"replay/transaction.go voteCacheHas GetParentAccount":                                            "1 commit",
 	"replay/transaction_processing_pure.go feeOnlyRollbackAccountsDataSize GetAccountFromAccountsDb": "1 parent",
 	"sealevel/blockhash_nonce.go IsTransactionAgeValid GetAccountFromAccountsDb":                     "1 parent",

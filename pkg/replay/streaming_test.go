@@ -1223,3 +1223,50 @@ func TestStreamingDiscardPreservesLaterLeaderStakeEntries(t *testing.T) {
 	}
 	require.True(t, found, "discard must not remove the independent leader bank's stake entries")
 }
+
+func TestStreamingPreAlpenglowBatchZeroOpensAndHandshakes(t *testing.T) {
+	StreamingExecutionCfg = StreamingExecutionConfig{Enabled: true}
+	defer func() { StreamingExecutionCfg = StreamingExecutionConfig{} }()
+
+	h := newStreamingTestHarness(t)
+	txs := transferTransactions(t, 2, 1100)
+
+	// 1. Pre-Alpenglow batch 0 with ParentSlot > 0 is recognized as an opening batch.
+	batch0 := turbine.NewDetachedStreamBatch(h.gen, 0, 1, txs[:1], verifiedIdentities(t, txs[:1]))
+	require.False(t, isStreamingOpenBatch(batch0), "batch 0 with zero ParentSlot must not open")
+	batch0.ParentSlot = 41
+	require.True(t, isStreamingOpenBatch(batch0), "pre-Alpenglow batch 0 with ParentSlot>0 must open")
+
+	// 2. Eligibility allows !HasParentBlockID when !alpenglowClock, and rejects when alpenglowClock==true.
+	h.exec.deps.alpenglowClock = false
+	h.exec.deps.executedBlockID = func(uint64) (solana.Hash, bool) { return solana.Hash{}, false }
+	require.Equal(t, "", h.exec.eligibility(batch0))
+	h.exec.deps.alpenglowClock = true
+	require.Equal(t, "alpenglow stream requires parent block id", h.exec.eligibility(batch0))
+	h.exec.deps.alpenglowClock = false
+
+	// 3. Handshake accepts matching pre-Alpenglow block and rejects Alpenglow block or wrong parent.
+	h.exec.current.preAlpenglow = true
+	h.exec.current.parentID = solana.Hash{}
+	h.exec.current.nextStart = 0
+	h.exec.handleEvent(h.event(batch0))
+	sameTransactions(t, txs[:1], h.executed())
+
+	shell := h.env.exec.block
+	blk := &b.Block{
+		Slot:             shell.Slot,
+		Epoch:            shell.Epoch,
+		ParentSlot:       shell.ParentSlot,
+		ParentBankhash:   shell.ParentBankhash,
+		Features:         shell.Features,
+		FromLiveStream:   true,
+		SourceParentSlot: 41,
+		Transactions:     txs,
+	}
+	require.Equal(t, "", h.exec.handshake(blk, h.env.exec.parentBankSysvars))
+	blk.HasAlpenglowParentBlockID = true
+	require.Equal(t, "parent", h.exec.handshake(blk, h.env.exec.parentBankSysvars))
+	blk.HasAlpenglowParentBlockID = false
+	blk.SourceParentSlot = 40
+	require.Equal(t, "parent", h.exec.handshake(blk, h.env.exec.parentBankSysvars))
+}

@@ -53,6 +53,9 @@ func (budget *metadataBudget) reserve(bytes uint64) bool {
 	if budget == nil {
 		return true
 	}
+	if bytes > metadataBlockLimit {
+		return false
+	}
 	for {
 		used := budget.used.Load()
 		if used > metadataBlockLimit || bytes > metadataBlockLimit-used {
@@ -108,22 +111,18 @@ func (metadata *transactionMetadata) reserveExecution(budget *metadataBudget, ex
 		bytes += n
 		return true
 	}
-	for _, instruction := range execCtx.InnerInstrs {
+	if nInner := uint64(len(execCtx.InnerInstrs)); nInner > 0 {
 		// Assembly grows byte slices; allow spare capacity without changing the
 		// shared simulation encoder merely to tighten this optional budget.
-		if !add(256) || !add(uint64(len(instruction.Data))) || !add(uint64(len(instruction.Data))) ||
-			!add(uint64(len(instruction.Accounts))) || !add(uint64(len(instruction.Accounts))) {
+		innerBytes := uint64(execCtx.RecordedInnerInstructionBytes())
+		if nInner > metadataRecordLimit/256 || !add(nInner*256) || !add(innerBytes) || !add(innerBytes) {
 			return errMetadataInnerBudget
 		}
 	}
 	if recorder, ok := execCtx.Log.(*sealevel.LogRecorder); ok {
-		if !add(uint64(len(recorder.Logs)) * 32) {
+		nLogs := uint64(len(recorder.Logs))
+		if nLogs > metadataRecordLimit/32 || !add(nLogs*32) || !add(uint64(recorder.RecordedBytes())) {
 			return errMetadataLogBudget
-		}
-		for _, entry := range recorder.Logs {
-			if !add(uint64(len(entry))) {
-				return errMetadataLogBudget
-			}
 		}
 	}
 	_, data := execCtx.TransactionContext.ReturnData()

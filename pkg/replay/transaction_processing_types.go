@@ -51,6 +51,14 @@ type LoadAndExecuteTransactionOutput struct {
 	// limits for block-cost accounting and retains the validation error as its
 	// transaction status.
 	ProcessedAsNoOp bool
+	// CapturedFullMeta reports whether this execution recorded logs, inner
+	// instructions, bounded metadata, and pre-balances so feed full-metadata capture
+	// can adopt the result directly without re-executing.
+	CapturedFullMeta bool
+	// PreTokenSnap holds pre-fee token account & in-tx mint state decoded
+	// directly from TransactionAccounts when CapturedFullMeta is true.
+	PreTokenSnap    feedTokenSnapshot
+	HasPreTokenSnap bool
 }
 
 // TransactionProcessingResult represents the result of processing a transaction

@@ -82,6 +82,15 @@ type LoadAndExecuteTransactionInput struct {
 	// them for RPC compatibility.
 	RecordLogs      bool
 	boundedMetadata bool
+
+	// Optional caller-provided slab/stack scratch for the live feed hot path.
+	// PreBalancesBuf and LogSlab may also be provided by speculative work-ahead
+	// executions (carving distinct slab slices); PreTokenBalBuf/PreTokenMintBuf
+	// are only set on synchronous replay execution.
+	PreBalancesBuf  []uint64
+	PreTokenBalBuf  []transactionTokenFact
+	PreTokenMintBuf []feedInlineMint
+	LogSlab         *sealevel.LogSlab
 }
 
 // LoadAndExecuteTransaction is a pure function that loads and executes a transaction.
@@ -167,6 +176,7 @@ func LoadAndExecuteTransaction(input LoadAndExecuteTransactionInput) LoadAndExec
 func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *PreparedTransaction) LoadAndExecuteTransactionOutput {
 	tx := input.Transaction
 	slotCtx := input.SlotCtx
+	capturedFullMeta := input.RecordLogs && input.RecordInnerInstructions && input.boundedMetadata && input.CapturePreBalances
 
 	if input.Arena != nil {
 		input.Arena.Reset()
@@ -322,10 +332,15 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 	}
 
 	// Base output fields for all paths after parsing
+	var preTokenSnap feedTokenSnapshot
+	var hasPreTokenSnap bool
 	baseFields := func(out *LoadAndExecuteTransactionOutput) {
 		out.Instrs = instrs
 		out.ComputeBudgetLimits = computeBudgetLimits
 		out.LoadedAccountsDataSize = loadedAccountsDataSize
+		out.CapturedFullMeta = capturedFullMeta
+		out.PreTokenSnap = preTokenSnap
+		out.HasPreTokenSnap = hasPreTokenSnap
 	}
 
 	if err == TxErrMaxLoadedAccountsDataSizeExceeded || err == TxErrInvalidProgramForExecution || err == TxErrProgramAccountNotFound {
@@ -363,7 +378,11 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 	var logger sealevel.Logger = discardLogger{}
 	if !input.LeanResult || input.RecordLogs {
 		if input.boundedMetadata {
-			logRecorder = sealevel.NewBoundedLogRecorder()
+			if input.LogSlab != nil {
+				logRecorder = sealevel.NewBoundedLogRecorderWithSlab(input.LogSlab)
+			} else {
+				logRecorder = sealevel.NewBoundedLogRecorder()
+			}
 		} else {
 			logRecorder = new(sealevel.LogRecorder)
 		}
@@ -387,16 +406,33 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 	execCtx.RecordInnerInstructions = input.RecordInnerInstructions
 	if input.RecordInnerInstructions && input.boundedMetadata {
 		execCtx.EnableBoundedInnerInstructions()
+		execCtx.SharedInnerSlab = input.LogSlab
 	}
 
-	// Capture pre-balance lamports (before fee deduction)
+	// Capture pre-balance lamports (before fee deduction). When LeanResult is
+	// active alongside CapturePreBalances (the feed hot path), over-allocate to
+	// 2*n so recordSuccessCommit/recordFailedCommit can carve postBalances from
+	// the second half without a second heap allocation.
 	var preBalances []uint64
 	if !input.LeanResult || input.CapturePreBalances {
-		preBalances = make([]uint64, len(tx.Message.AccountKeys))
+		nKeys := len(tx.Message.AccountKeys)
+		if input.LeanResult && input.CapturePreBalances && nKeys > 0 {
+			if cap(input.PreBalancesBuf) >= 2*nKeys {
+				preBalances = input.PreBalancesBuf[: nKeys : 2*nKeys]
+			} else {
+				preBalances = make([]uint64, nKeys, 2*nKeys)
+			}
+		} else {
+			preBalances = make([]uint64, nKeys)
+		}
 		for i := range tx.Message.AccountKeys {
 			acct := execCtx.TransactionContext.Accounts.Accounts[i]
 			preBalances[i] = acct.Lamports
 		}
+	}
+	if capturedFullMeta {
+		preTokenSnap = captureFeedTokenSnapshotFromExecInto(tx, &execCtx.TransactionContext.Accounts, input.PreTokenBalBuf, input.PreTokenMintBuf)
+		hasPreTokenSnap = true
 	}
 
 	// Snapshot accounts so the simulate response can decode pre-state
@@ -579,6 +615,9 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 			Instrs:                 instrs,
 			ComputeBudgetLimits:    computeBudgetLimits,
 			LoadedAccountsDataSize: loadedAccountsDataSize,
+			CapturedFullMeta:       capturedFullMeta,
+			PreTokenSnap:           preTokenSnap,
+			HasPreTokenSnap:        hasPreTokenSnap,
 		}
 	}
 
@@ -618,6 +657,9 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 			Instrs:                 instrs,
 			ComputeBudgetLimits:    computeBudgetLimits,
 			LoadedAccountsDataSize: loadedAccountsDataSize,
+			CapturedFullMeta:       capturedFullMeta,
+			PreTokenSnap:           preTokenSnap,
+			HasPreTokenSnap:        hasPreTokenSnap,
 		}
 	}
 

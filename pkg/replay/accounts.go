@@ -80,7 +80,7 @@ func loadAndValidateTxAccts(slotCtx *sealevel.SlotCtx, txAcctMetas []*solana.Acc
 	var loadedBytesAccumulator uint32
 	if txAcctMetas == nil {
 		var err error
-		txAcctMetas, err = tx.AccountMetaList()
+		txAcctMetas, err = txAccountMetaListFast(tx)
 		if err != nil {
 			return nil, nil, loadedBytesAccumulator, err
 		}
@@ -333,7 +333,7 @@ func isLoaderAcct(owner solana.PublicKey) bool {
 func loadAndValidateTxAcctsSimd186(slotCtx *sealevel.SlotCtx, txAcctMetas []*solana.AccountMeta, tx *solana.Transaction, instrs []sealevel.Instruction, instrsAcct *accounts.Account, loadedAcctBytesLimit uint32, overrides map[solana.PublicKey]*accounts.Account) (*sealevel.TransactionAccounts, []*solana.AccountMeta, uint32, error) {
 	if txAcctMetas == nil {
 		var err error
-		txAcctMetas, err = tx.AccountMetaList()
+		txAcctMetas, err = txAccountMetaListFast(tx)
 		if err != nil {
 			return nil, nil, 0, err
 		}

@@ -338,6 +338,17 @@ type transactionPublicationStats struct {
 }
 
 func handleModifiedAccounts(slotCtx *sealevel.SlotCtx, execCtx *sealevel.ExecutionCtx) transactionPublicationStats {
+	return handleModifiedAccountsWithFeed(slotCtx, execCtx, nil, nil, nil, 0)
+}
+
+func handleModifiedAccountsWithFeed(
+	slotCtx *sealevel.SlotCtx,
+	execCtx *sealevel.ExecutionCtx,
+	feedSlot *feedTxSlot,
+	tx *solana.Transaction,
+	feeInfo *fees.TxFeeInfo,
+	computeUnits uint64,
+) transactionPublicationStats {
 	// update account states in slotCtx for all accounts 'touched' during the tx's execution
 	transactionAccounts := &execCtx.TransactionContext.Accounts
 	var stats transactionPublicationStats
@@ -350,6 +361,9 @@ func handleModifiedAccounts(slotCtx *sealevel.SlotCtx, execCtx *sealevel.Executi
 	}
 	if err := accounts.SetTransactionAccounts(slotCtx.Accounts, transactionAccounts.Accounts, transactionAccounts.Touched); err != nil {
 		panic(fmt.Sprintf("unable to publish transaction account states: %s", err))
+	}
+	if feedSlot != nil {
+		feedSlot.recordSuccessCommit(transactionAccounts, tx, feeInfo, computeUnits)
 	}
 	transactionAccounts.ReleaseReplacedPooledBufs()
 	slotCtx.RecordModifiedAccountStates(transactionAccounts.Accounts, transactionAccounts.Touched)
@@ -582,6 +596,10 @@ func handleFailedTx(slotCtx *sealevel.SlotCtx, tx *solana.Transaction, instrs []
 }
 
 func handleFailedTxWithTimings(slotCtx *sealevel.SlotCtx, tx *solana.Transaction, instrs []sealevel.Instruction, computeBudgetLimits *sealevel.ComputeBudgetLimits, instrErr error, rentStateErr error, timings *metrics.TransactionTimings) (*fees.TxFeeInfo, error) {
+	return handleFailedTxWithFeed(slotCtx, tx, instrs, computeBudgetLimits, instrErr, rentStateErr, timings, nil, 0, nil)
+}
+
+func handleFailedTxWithFeed(slotCtx *sealevel.SlotCtx, tx *solana.Transaction, instrs []sealevel.Instruction, computeBudgetLimits *sealevel.ComputeBudgetLimits, instrErr error, rentStateErr error, timings *metrics.TransactionTimings, feedSlot *feedTxSlot, computeUnits uint64, rawTxErr *TransactionError) (*fees.TxFeeInfo, error) {
 	recordMetrics := slotCtx != nil && slotCtx.Replay
 	var totalStart time.Time
 	var preparationStart time.Time
@@ -651,6 +669,8 @@ func handleFailedTxWithTimings(slotCtx *sealevel.SlotCtx, tx *solana.Transaction
 		timings.AddTimingSince(metrics.TransactionTxFailedPayerPublication, payerStart)
 	}
 
+	var noncePubkey solana.PublicKey
+	var didAdvanceNonceAcct bool
 	if len(instrs) >= 1 {
 		instr := instrs[0]
 		recordNonce := recordMetrics && sealevel.IsNonceInstr(instr)
@@ -658,13 +678,16 @@ func handleFailedTxWithTimings(slotCtx *sealevel.SlotCtx, tx *solana.Transaction
 		if recordNonce {
 			nonceStart = time.Now()
 		}
-		noncePubkey, didAdvanceNonceAcct := sealevel.MaybeAdvanceNonceAccountForFailedTx(slotCtx, tx, instr)
+		noncePubkey, didAdvanceNonceAcct = sealevel.MaybeAdvanceNonceAccountForFailedTx(slotCtx, tx, instr)
 		if didAdvanceNonceAcct {
 			slotCtx.RecordModifiedAcct(noncePubkey)
 			if recordNonce {
 				timings.AddTimingSince(metrics.TransactionTxFailedNoncePublication, nonceStart)
 			}
 		}
+	}
+	if feedSlot != nil {
+		feedSlot.recordFailedCommit(slotCtx, tx, p, noncePubkey, didAdvanceNonceAcct, txFeeInfo, computeUnits, rawTxErr)
 	}
 
 	var relevantErr error
@@ -860,6 +883,10 @@ func processTransaction(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, 
 // whose metadata is being captured is always executed here, even when an
 // executed output is offered.
 func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, tx *solana.Transaction, txMeta *rpc.TransactionMeta, dbgOpts *DebugOptions, arena *arena.Arena[sealevel.BorrowedAccount], shouldVerifySignatures bool, executed *LoadAndExecuteTransactionOutput, timings *metrics.TransactionTimings, capture *transactionMetadataCapture, result *transactionResultCapture) (feeInfo *fees.TxFeeInfo, computeUnits uint64, executionErr error) {
+	return processTransactionWithResultAndFeed(slotCtx, sigverifyWg, tx, txMeta, dbgOpts, arena, shouldVerifySignatures, executed, timings, capture, result, nil)
+}
+
+func processTransactionWithResultAndFeed(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, tx *solana.Transaction, txMeta *rpc.TransactionMeta, dbgOpts *DebugOptions, arena *arena.Arena[sealevel.BorrowedAccount], shouldVerifySignatures bool, executed *LoadAndExecuteTransactionOutput, timings *metrics.TransactionTimings, capture *transactionMetadataCapture, result *transactionResultCapture, feedSlot *feedTxSlot) (feeInfo *fees.TxFeeInfo, computeUnits uint64, executionErr error) {
 	if result != nil {
 		*result = transactionResultCapture{}
 	}
@@ -941,17 +968,41 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 		}
 	}
 
+	feedMatchedTx := false
+	feedFullMeta := false
+	if feedSlot != nil && (!slotCtx.PrivateReplay || feedSlot.allowPrivate()) {
+		feedMatchedTx = feedSlot.begin(tx)
+		if feedMatchedTx && feedSlot.wantsFullMeta() {
+			feedFullMeta = feedSlot.prepareFullMeta(slotCtx, tx)
+		}
+	}
+
 	// Execute via pure function
 	var output LoadAndExecuteTransactionOutput
-	if executed != nil && metadata == nil && rpcCap == nil {
+	var preTokenScratch *feedPreTokenScratch
+	if executed != nil && metadata == nil && rpcCap == nil && (!feedFullMeta || executed.CapturedFullMeta) {
 		output = *executed
 	} else {
 		input := transactionExecutionInput(slotCtx, tx, txMeta, arena, debugTx, captureTx)
 		input.TimingRecorder = timings
-		if metadata != nil {
+		if feedMatchedTx {
+			input.CapturePreBalances = true
+			if feedSlot != nil && len(tx.Message.AccountKeys) > 0 {
+				input.PreBalancesBuf = feedSlot.allocBalancePair(len(tx.Message.AccountKeys))
+			}
+		}
+		if metadata != nil || feedFullMeta {
 			input.RecordLogs = true
 			input.boundedMetadata = true
 			input.RecordInnerInstructions = true
+			if feedFullMeta {
+				if txHasTokenProgram(tx) {
+					preTokenScratch = acquireFeedPreTokenScratch()
+					input.PreTokenBalBuf = preTokenScratch.balances[:0]
+					input.PreTokenMintBuf = preTokenScratch.mints[:0]
+				}
+				input.LogSlab = feedSlot.logSlab()
+			}
 		}
 		if rpcCap != nil {
 			// An early execution records no logs, inner instructions or
@@ -962,6 +1013,9 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 			input.RecordInnerInstructions = true
 		}
 		output = LoadAndExecuteTransaction(input)
+	}
+	if feedSlot != nil && feedMatchedTx {
+		feedSlot.setPreBalances(output.PreBalances, slotCtx, tx)
 	}
 	if rpcCap != nil {
 		rpcCap.observe(&output)
@@ -987,6 +1041,15 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 				capture.Record = metadata
 			}
 		}()
+	}
+
+	if feedFullMeta {
+		defer func(out *LoadAndExecuteTransactionOutput, sc *feedPreTokenScratch) {
+			if feeInfo != nil {
+				feedSlot.finishFullMeta(slotCtx, tx, out)
+			}
+			releaseFeedPreTokenScratch(sc)
+		}(&output, preTokenScratch)
 	}
 
 	execCtx := output.ExecCtx
@@ -1049,6 +1112,9 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 			if computeBudgetLimits != nil {
 				computeUnits = uint64(computeBudgetLimits.ComputeUnitLimit)
 			}
+			if feedSlot != nil {
+				feedSlot.recordNoOp(slotCtx, tx, output.FeeInfo, computeUnits, txErr)
+			}
 			return output.FeeInfo, computeUnits, txErr.InstructionError
 		}
 
@@ -1068,8 +1134,9 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 		case TransactionErrorMaxLoadedAccountsDataSizeExceeded,
 			TransactionErrorInvalidProgramForExecution,
 			TransactionErrorProgramAccountNotFound:
-			txFeeInfo, err := handleFailedTxWithTimings(slotCtx, tx, instrs, computeBudgetLimits, txErr.InstructionError, nil, timings)
-			return txFeeInfo, processTransactionComputeUnits(execCtx), err
+			cu := processTransactionComputeUnits(execCtx)
+			txFeeInfo, err := handleFailedTxWithFeed(slotCtx, tx, instrs, computeBudgetLimits, txErr.InstructionError, nil, timings, feedSlot, cu, txErr)
+			return txFeeInfo, cu, err
 
 		case TransactionErrorInsufficientFundsForFee:
 			// A fee-payer validation failure is unprocessable unless SIMD-0290
@@ -1080,15 +1147,17 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 			if execCtx != nil && execCtx.TransactionContext != nil {
 				execCtx.TransactionContext.Accounts.ReleaseFailedPooledBufs()
 			}
-			txFeeInfo, err := handleFailedTxWithTimings(slotCtx, tx, instrs, computeBudgetLimits, txErr.InstructionError, nil, timings)
-			return txFeeInfo, processTransactionComputeUnits(execCtx), err
+			cu := processTransactionComputeUnits(execCtx)
+			txFeeInfo, err := handleFailedTxWithFeed(slotCtx, tx, instrs, computeBudgetLimits, txErr.InstructionError, nil, timings, feedSlot, cu, txErr)
+			return txFeeInfo, cu, err
 
 		case TransactionErrorInsufficientFundsForRent:
 			if execCtx != nil && execCtx.TransactionContext != nil {
 				execCtx.TransactionContext.Accounts.ReleaseFailedPooledBufs()
 			}
-			txFeeInfo, err := handleFailedTxWithTimings(slotCtx, tx, instrs, computeBudgetLimits, nil, txErr.InstructionError, timings)
-			return txFeeInfo, processTransactionComputeUnits(execCtx), err
+			cu := processTransactionComputeUnits(execCtx)
+			txFeeInfo, err := handleFailedTxWithFeed(slotCtx, tx, instrs, computeBudgetLimits, nil, txErr.InstructionError, timings, feedSlot, cu, txErr)
+			return txFeeInfo, cu, err
 
 		default:
 			return nil, processTransactionComputeUnits(execCtx), txErr.InstructionError
@@ -1188,14 +1257,15 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 	if slotCtx.Replay {
 		start = time.Now()
 	}
-	if err := applySuccessfulTransactionState(slotCtx, execCtx, output.ExecutionResult); err != nil {
+	cu := processTransactionComputeUnits(execCtx)
+	if err := applySuccessfulTransactionStateWithFeed(slotCtx, execCtx, output.ExecutionResult, feedSlot, tx, txFeeInfo, cu); err != nil {
 		panic(fmt.Sprintf("unable to apply successful transaction %s in slot %d: %v", tx.Signatures[0], slotCtx.Slot, err))
 	}
 	if slotCtx.Replay {
 		timings.AddTimingSince(metrics.TransactionTxUpdateAccounts, start)
 	}
 
-	return txFeeInfo, processTransactionComputeUnits(execCtx), nil
+	return txFeeInfo, cu, nil
 }
 
 func isDebugTransaction(tx *solana.Transaction, dbgOpts *DebugOptions) bool {

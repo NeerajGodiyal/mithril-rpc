@@ -323,10 +323,38 @@ type workAhead struct {
 	aheadHeap *readyHeap
 	funnel    *workAheadFunnel // completion funnel diagnostic, or nil
 
-	slot      uint64
-	ranMarked atomic.Bool // the slot is recorded as having run early executions (footer shutoff)
-	pressure  *workAheadPressure
-	claims    *workAheadClaims // MITHRIL_WORK_AHEAD_CLAIM_LOG
+	slot            uint64
+	ranMarked       atomic.Bool // the slot is recorded as having run early executions (footer shutoff)
+	pressure        *workAheadPressure
+	claims          *workAheadClaims // MITHRIL_WORK_AHEAD_CLAIM_LOG
+	fullMeta        func(int) bool
+	wantPreBalances func(int) bool
+	preBalancesBuf  func(int, int) []uint64
+	logSlab         func(int) *sealevel.LogSlab
+}
+
+func (w *workAhead) setFullMeta(fn func(int) bool) {
+	if w != nil {
+		w.fullMeta = fn
+	}
+}
+
+func (w *workAhead) setWantPreBalances(fn func(int) bool) {
+	if w != nil {
+		w.wantPreBalances = fn
+	}
+}
+
+func (w *workAhead) setPreBalancesBuf(fn func(int, int) []uint64) {
+	if w != nil {
+		w.preBalancesBuf = fn
+	}
+}
+
+func (w *workAhead) setLogSlab(fn func(int) *sealevel.LogSlab) {
+	if w != nil {
+		w.logSlab = fn
+	}
 }
 
 // newWorkAhead returns nil when work-ahead is off or cannot run for this view.
@@ -806,6 +834,23 @@ func (w *workAhead) run(idx int) {
 	captureTx := len(tx.Signatures) > 0 && txCaptureActive()
 	input := transactionExecutionInput(sealed, tx, w.txMeta(idx), workerArena, false, captureTx)
 	input.Speculative = true
+	if w.fullMeta != nil && w.fullMeta(idx) {
+		input.CapturePreBalances = true
+		if w.preBalancesBuf != nil && len(tx.Message.AccountKeys) > 0 {
+			input.PreBalancesBuf = w.preBalancesBuf(idx, len(tx.Message.AccountKeys))
+		}
+		input.RecordLogs = true
+		input.boundedMetadata = true
+		input.RecordInnerInstructions = true
+		if w.logSlab != nil {
+			input.LogSlab = w.logSlab(idx)
+		}
+	} else if w.wantPreBalances != nil && w.wantPreBalances(idx) {
+		input.CapturePreBalances = true
+		if w.preBalancesBuf != nil && len(tx.Message.AccountKeys) > 0 {
+			input.PreBalancesBuf = w.preBalancesBuf(idx, len(tx.Message.AccountKeys))
+		}
+	}
 	if workAheadCancel {
 		input.SpeculativeCancel = &e.cancel
 	}

@@ -23,6 +23,7 @@ type LocalLeaderCommit struct {
 	HasBlockID       bool
 	ParentBlockID    [32]byte
 	HasParentBlockID bool
+	feedCapture      *feedBlockCapture
 }
 
 // ErrLocalLeaderCommitMismatch prevents a stale producer bank from publishing
@@ -51,7 +52,7 @@ func RegisterLocalLeaderBlockCommit(slotCtx *sealevel.SlotCtx, produced *b.Block
 	if len(rewardReceipts) != 0 {
 		receipt = rewardReceipts[0]
 	}
-	commit := LocalLeaderCommit{SlotCtx: slotCtx, EpochRewards: receipt, ParentSlot: slotCtx.ParentSlot}
+	commit := LocalLeaderCommit{SlotCtx: slotCtx, EpochRewards: receipt, ParentSlot: slotCtx.ParentSlot, feedCapture: producerFeedCaptures.take(slotCtx)}
 	if produced != nil {
 		commit.ParentBankhash = produced.ParentBankhash
 		commit.BlockID, commit.HasBlockID = produced.AlpenglowBlockID, produced.HasAlpenglowBlockID
@@ -124,6 +125,10 @@ func adoptLocalLeaderBlock(
 		return nil, fmt.Errorf("adopt local leader block slot %d: %w", block.Slot, err)
 	}
 	modified := collectAdoptAccounts(slotCtx, block)
+	if commit.feedCapture != nil {
+		commit.feedCapture.recordBankEndAccounts(modified)
+		feedCaptures.put(slotCtx, commit.feedCapture)
+	}
 	bankhash := append([]byte(nil), slotCtx.FinalBankhash...)
 	if tail := normalizeUnrootedState(tail); tail != nil {
 		recordSlotStakeChange(tail, slotCtx, modified)

@@ -104,17 +104,18 @@ var _ streamingFeed = (*blockstream.BlockSource)(nil)
 // read loop-local state (last slot context, frontier, features, switch
 // status) at call time so the executor never caches a stale view.
 type streamingDeps struct {
-	acctsDb             *accountsdb.AccountsDb
-	feed                streamingFeed
-	epochSchedule       *sealevel.SysvarEpochSchedule
-	txParallelism       int
-	dbgOpts             *DebugOptions
-	persistedHashes     *persistedTracker
-	tail                unrootedState
-	transactionStatuses *TransactionStatusCache
-	transactionHistory  *TransactionHistorySession
-	transactionResults  *TransactionResultSession
-	alpenglowClock      bool
+	acctsDb              *accountsdb.AccountsDb
+	feed                 streamingFeed
+	epochSchedule        *sealevel.SysvarEpochSchedule
+	txParallelism        int
+	dbgOpts              *DebugOptions
+	persistedHashes      *persistedTracker
+	tail                 unrootedState
+	transactionStatuses  *TransactionStatusCache
+	transactionHistory   *TransactionHistorySession
+	transactionResults   *TransactionResultSession
+	alpenglowClock       bool
+	alpenglowClockActive func() bool
 
 	lastSlotCtx func() *sealevel.SlotCtx
 	frontier    func() uint64
@@ -177,11 +178,12 @@ type streamingObservation struct {
 
 // streamingSlot is one in-progress stream.
 type streamingSlot struct {
-	slot       uint64
-	generation turbine.StreamGeneration
-	parentSlot uint64
-	parentID   solana.Hash
-	exec       *blockExecution
+	slot         uint64
+	generation   turbine.StreamGeneration
+	parentSlot   uint64
+	parentID     solana.Hash
+	preAlpenglow bool
+	exec         *blockExecution
 	// origin holds the block's own transaction objects in executed order;
 	// the bank executes stream-owned copies (block.ExecutionCopies), and the
 	// handshake proves the block by these originals.
@@ -321,7 +323,7 @@ func (s *streamingExecutor) handleEvent(event turbine.StreamEvent) {
 			s.consume()
 			return
 		}
-		if event.Batch.Marker == turbine.StreamMarkerHeader && event.Batch.Start == 0 {
+		if isStreamingOpenBatch(event.Batch) {
 			s.rememberHeader(event.Batch)
 		} else {
 			s.recoverHeader(event.Slot, event.Generation)
@@ -424,11 +426,20 @@ func (s *streamingExecutor) recoverHeader(slot uint64, g turbine.StreamGeneratio
 	if retired, ok := s.retired[slot]; ok && retired == g {
 		return
 	}
-	// Sorted by start: the header is the first batch, at 0, or not decoded.
+	// Sorted by start: the opening batch is at 0 (Alpenglow header marker, or
+	// pre-Alpenglow data batch 0 carrying shred ParentSlot).
 	pending := s.deps.feed.PendingStreamBatches(g, 0)
-	if len(pending) > 0 && pending[0].Start == 0 && pending[0].Marker == turbine.StreamMarkerHeader {
+	if len(pending) > 0 && isStreamingOpenBatch(pending[0]) {
 		s.rememberHeader(pending[0])
 	}
+}
+
+func isStreamingOpenBatch(batch *turbine.StreamBatch) bool {
+	if batch == nil || batch.Start != 0 {
+		return false
+	}
+	return batch.Marker == turbine.StreamMarkerHeader ||
+		(batch.Marker == turbine.StreamMarkerNone && batch.ParentSlot > 0)
 }
 
 // retire records that generation g of slot must not open again through
@@ -508,6 +519,17 @@ func (s *streamingExecutor) tryOpen() {
 	}
 }
 
+// isAlpenglowClock reports whether the current slot executes under Alpenglow
+// clock/header rules. When alpenglowClockActive is wired, it tracks live
+// feature activation dynamically so pre-Alpenglow Mainnet slots remain eligible
+// for streaming execution.
+func (d streamingDeps) isAlpenglowClock() bool {
+	if d.alpenglowClockActive != nil {
+		return d.alpenglowClockActive()
+	}
+	return d.alpenglowClock
+}
+
 // eligibility returns an empty string when a stream may open on header, or
 // the reason it may not.
 func (s *streamingExecutor) eligibility(header *turbine.StreamBatch) string {
@@ -525,9 +547,13 @@ func (s *streamingExecutor) eligibility(header *turbine.StreamBatch) string {
 	if frontier := d.frontier(); header.Slot <= frontier || header.Slot-frontier > streamingMaxSlotDistance || header.ParentSlot != last.Slot {
 		return fmt.Sprintf("slot %d on parent %d does not extend the executed frontier %d (parent context %d)", header.Slot, header.ParentSlot, frontier, last.Slot)
 	}
-	executedID, ok := d.executedBlockID(last.Slot)
-	if !ok || executedID == (solana.Hash{}) || executedID != header.ParentBlockID {
-		return "parent block id does not match the executed parent"
+	if header.HasParentBlockID || header.Marker == turbine.StreamMarkerHeader {
+		executedID, ok := d.executedBlockID(last.Slot)
+		if !ok || executedID == (solana.Hash{}) || executedID != header.ParentBlockID {
+			return "parent block id does not match the executed parent"
+		}
+	} else if d.isAlpenglowClock() {
+		return "alpenglow stream requires parent block id"
 	}
 	if d.switchPending() {
 		return "fork switch pending"
@@ -547,12 +573,13 @@ func (s *streamingExecutor) eligibility(header *turbine.StreamBatch) string {
 func (s *streamingExecutor) openStream(header *turbine.StreamBatch) {
 	d := s.deps
 	last := d.lastSlotCtx()
+	hasParentID := header.HasParentBlockID || header.Marker == turbine.StreamMarkerHeader
 	shell := &b.Block{
 		Slot:                      header.Slot,
 		SourceParentSlot:          header.ParentSlot,
 		FromLiveStream:            true,
 		AlpenglowParentBlockID:    header.ParentBlockID,
-		HasAlpenglowParentBlockID: true,
+		HasAlpenglowParentBlockID: hasParentID,
 	}
 	shell.Epoch = d.epochSchedule.GetEpoch(shell.Slot)
 	// Same derivation the loop applies to the complete block, minus the
@@ -573,9 +600,10 @@ func (s *streamingExecutor) openStream(header *turbine.StreamBatch) {
 	// discard restores the parent's view; the accepted bank leaves it as a
 	// whole-block open would have.
 	sysvarCacheAtOpen := sealevel.SysvarCache
-	exec := newBlockExecution(d.acctsDb, shell, d.epochSchedule, StreamingExecutionCfg.workers(d.txParallelism), d.dbgOpts, d.persistedHashes, d.tail, d.transactionStatuses, d.alpenglowClock, last.BankSysvars())
+	exec := newBlockExecution(d.acctsDb, shell, d.epochSchedule, StreamingExecutionCfg.workers(d.txParallelism), d.dbgOpts, d.persistedHashes, d.tail, d.transactionStatuses, d.isAlpenglowClock(), last.BankSysvars())
 	exec.metadata = d.transactionHistory.begin()
 	exec.results = d.transactionResults.begin()
+	exec.feedCapture = openFeedBlockCapture(shell.Slot, shell.ParentSlot, 0)
 	if err := exec.open(); err != nil {
 		exec.close()
 		d.transactionHistory.finish(exec.metadata, false)
@@ -584,6 +612,7 @@ func (s *streamingExecutor) openStream(header *turbine.StreamBatch) {
 		mlog.Log.Warnf("streaming: slot %d not opened: %v", shell.Slot, err)
 		return
 	}
+	exec.feedCapture.beginStreaming()
 	exec.slotCtx.DeferVoteCachePublication = true
 	exec.slotCtx.TrackProgramCacheAdds = true
 	exec.setReplayStage("streaming_wait")
@@ -593,6 +622,7 @@ func (s *streamingExecutor) openStream(header *turbine.StreamBatch) {
 		generation:         header.Generation,
 		parentSlot:         header.ParentSlot,
 		parentID:           header.ParentBlockID,
+		preAlpenglow:       !hasParentID,
 		exec:               exec,
 		pending:            make(map[uint32]*turbine.StreamBatch),
 		openedAt:           time.Now(),
@@ -798,6 +828,7 @@ func (s *streamingExecutor) executeGroup(group []*turbine.StreamBatch) error {
 	}
 	cur.origin = append(cur.origin, txs...)
 	cur.groups = append(cur.groups, streamingGroup{readyAt: readyAt, joinedAt: joinedAt, startedAt: started, finishedAt: time.Now(), batches: len(group), transactions: len(txs)})
+	cur.exec.feedCapture.flushStreamingDelta()
 	if !cur.completed && cur.exec != nil && cur.exec.streamPrehash != nil {
 		cur.exec.streamPrehash.onGroupComplete()
 	}
@@ -821,6 +852,8 @@ func (s *streamingExecutor) discard(reason string) {
 	exec := cur.exec
 	if exec != nil {
 		exec.close()
+		exec.feedCapture.discardStreaming("streaming discard: " + reason)
+		exec.feedCapture = nil
 		s.deps.transactionHistory.finish(exec.metadata, false)
 		s.deps.transactionResults.discardCapture(exec.results)
 		if exec.slotCtx != nil {
@@ -947,7 +980,7 @@ func (s *streamingExecutor) finalize(block *b.Block, parentBankSysvars *sealevel
 	exec.block = block
 	exec.slotCtx.Blockhash = block.Blockhash
 	exec.slotCtx.Epoch = block.Epoch
-	if requireAlpenglowBlockFooter(block, exec.slotCtx, s.deps.alpenglowClock) {
+	if requireAlpenglowBlockFooter(block, exec.slotCtx, s.deps.isAlpenglowClock()) {
 		if err := validateAlpenglowFooterNanosecondClock(exec.slotCtx, block); err != nil {
 			return fail("footer_clock", err)
 		}
@@ -1011,7 +1044,9 @@ func (s *streamingExecutor) handshake(block *b.Block, parentBankSysvars *sealeve
 		return "slot"
 	case block.IsSkipped || !block.FromLiveStream:
 		return "not a live block"
-	case !block.HasAlpenglowParentBlockID || block.AlpenglowParentBlockID != cur.parentID || block.SourceParentSlot != cur.parentSlot:
+	case !cur.preAlpenglow && (!block.HasAlpenglowParentBlockID || block.AlpenglowParentBlockID != cur.parentID || block.SourceParentSlot != cur.parentSlot):
+		return "parent"
+	case cur.preAlpenglow && (block.HasAlpenglowParentBlockID || block.SourceParentSlot != cur.parentSlot):
 		return "parent"
 	case block.ParentSlot != exec.block.ParentSlot || block.ParentBankhash != exec.block.ParentBankhash:
 		return "configured parent"

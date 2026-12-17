@@ -420,6 +420,10 @@ func (r *CheckpointReplay) Next(block *b.Block) (*sealevel.SlotCtx, error) {
 // next is Next, optionally capturing metadata for selected transactions and
 // executing one transaction in full even if it is a recorded failure.
 func (r *CheckpointReplay) next(block *b.Block, capture *blockMetadataCapture, execute *solana.Signature) (*sealevel.SlotCtx, error) {
+	return r.nextWithFeed(block, capture, execute, nil)
+}
+
+func (r *CheckpointReplay) nextWithFeed(block *b.Block, capture *blockMetadataCapture, execute *solana.Signature, privateFeed *feedBlockCapture) (*sealevel.SlotCtx, error) {
 	if block == nil || block.Slot <= r.parent.Slot {
 		return nil, fmt.Errorf("checkpoint replay at slot %d cannot take this block", r.parent.Slot)
 	}
@@ -441,7 +445,7 @@ func (r *CheckpointReplay) next(block *b.Block, capture *blockMetadataCapture, e
 			block.ReplayHints = use
 		}
 	}
-	slotCtx, err := processBlock(r.db, block, r.epochSchedule, r.workers, nil, r.hashes, r.tail, r.statuses, true, r.parentSysvars, capture)
+	slotCtx, err := processBlockWithAll(r.db, block, r.epochSchedule, r.workers, nil, r.hashes, r.tail, r.statuses, true, r.parentSysvars, capture, nil, privateFeed)
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint replay of slot %d: %w", block.Slot, err)
 	}

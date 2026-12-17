@@ -14,6 +14,18 @@ import (
 )
 
 func applySuccessfulTransactionState(slotCtx *sealevel.SlotCtx, execCtx *sealevel.ExecutionCtx, executionResult *TransactionExecutionResult) error {
+	return applySuccessfulTransactionStateWithFeed(slotCtx, execCtx, executionResult, nil, nil, nil, 0)
+}
+
+func applySuccessfulTransactionStateWithFeed(
+	slotCtx *sealevel.SlotCtx,
+	execCtx *sealevel.ExecutionCtx,
+	executionResult *TransactionExecutionResult,
+	feedSlot *feedTxSlot,
+	tx *solana.Transaction,
+	feeInfo *fees.TxFeeInfo,
+	computeUnits uint64,
+) error {
 	if execCtx == nil {
 		return fmt.Errorf("missing execution context")
 	}
@@ -41,7 +53,7 @@ func applySuccessfulTransactionState(slotCtx *sealevel.SlotCtx, execCtx *sealeve
 		learnUnchanged(execCtx)
 	}
 	replayHintsAtCommit(slotCtx, execCtx)
-	stats := handleModifiedAccounts(slotCtx, execCtx)
+	stats := handleModifiedAccountsWithFeed(slotCtx, execCtx, feedSlot, tx, feeInfo, computeUnits)
 	if recordMetrics {
 		execCtx.TimingRecorder.AddTimingSince(metrics.TransactionTxPublishTouchedAccountState, touchedStart)
 		atomic.AddUint64(&metrics.GlobalBlockReplay.TxPublicationTouchedAccounts, stats.touchedAccounts)
@@ -67,23 +79,64 @@ func applySuccessfulTransactionState(slotCtx *sealevel.SlotCtx, execCtx *sealeve
 // LoadAndExecuteTransaction result into slotCtx. Divergence checks are
 // skipped; callers must only pass outputs with no TransactionError.
 func ApplySuccessfulTransaction(slotCtx *sealevel.SlotCtx, output LoadAndExecuteTransactionOutput) error {
+	return ApplySuccessfulTransactionWithFeed(slotCtx, 0, nil, output)
+}
+
+// ApplySuccessfulTransactionWithFeed commits a successful producer transaction
+// and records its feed capture slot when a producer feed capture is active.
+func ApplySuccessfulTransactionWithFeed(slotCtx *sealevel.SlotCtx, txIdx int, tx *solana.Transaction, output LoadAndExecuteTransactionOutput) error {
 	if err := checkSuccessfulTransaction(slotCtx, output); err != nil {
 		return err
 	}
-	return applySuccessfulTransactionState(slotCtx, output.ExecCtx, output.ExecutionResult)
+	var feedSlot *feedTxSlot
+	var cu uint64
+	if fc := producerFeedCaptures.get(slotCtx); fc != nil && tx != nil {
+		fc.ensureTxSlots(txIdx + 1)
+		feedSlot = fc.txSlot(txIdx)
+		if feedSlot.begin(tx) {
+			feedSlot.setPreBalances(output.PreBalances, slotCtx, tx)
+		}
+		if output.ExecCtx != nil {
+			cu = output.ExecCtx.ComputeMeter.Used()
+		}
+	}
+	return applySuccessfulTransactionStateWithFeed(slotCtx, output.ExecCtx, output.ExecutionResult, feedSlot, tx, output.FeeInfo, cu)
 }
 
 // ApplySuccessfulTransactions commits successful results in order. It checks
 // every result before applying any, so either all of them land or none do.
 func ApplySuccessfulTransactions(slotCtx *sealevel.SlotCtx, outputs []LoadAndExecuteTransactionOutput) error {
+	return ApplySuccessfulTransactionsWithFeed(slotCtx, 0, nil, outputs)
+}
+
+// ApplySuccessfulTransactionsWithFeed commits an ordered bundle of successful
+// producer transactions and records each transaction in the producer feed capture.
+func ApplySuccessfulTransactionsWithFeed(slotCtx *sealevel.SlotCtx, startIdx int, txs []*solana.Transaction, outputs []LoadAndExecuteTransactionOutput) error {
 	for idx, output := range outputs {
 		if err := checkSuccessfulTransaction(slotCtx, output); err != nil {
 			return fmt.Errorf("transaction %d: %w", idx, err)
 		}
 	}
+	fc := producerFeedCaptures.get(slotCtx)
+	if fc != nil && len(txs) == len(outputs) && len(outputs) > 0 {
+		fc.ensureTxSlots(startIdx + len(outputs))
+	}
 	for idx, output := range outputs {
+		var feedSlot *feedTxSlot
+		var tx *solana.Transaction
+		var cu uint64
+		if fc != nil && idx < len(txs) && txs[idx] != nil {
+			tx = txs[idx]
+			feedSlot = fc.txSlot(startIdx + idx)
+			if feedSlot.begin(tx) {
+				feedSlot.setPreBalances(output.PreBalances, slotCtx, tx)
+			}
+			if output.ExecCtx != nil {
+				cu = output.ExecCtx.ComputeMeter.Used()
+			}
+		}
 		// The checks above cover every applySuccessfulTransactionState error.
-		if err := applySuccessfulTransactionState(slotCtx, output.ExecCtx, output.ExecutionResult); err != nil {
+		if err := applySuccessfulTransactionStateWithFeed(slotCtx, output.ExecCtx, output.ExecutionResult, feedSlot, tx, output.FeeInfo, cu); err != nil {
 			panic(fmt.Sprintf("transaction %d failed to apply after its checks passed: %v", idx, err))
 		}
 	}
@@ -136,6 +189,12 @@ func includableFailure(output LoadAndExecuteTransactionOutput) bool {
 // transaction itself remains failed, but must be recorded in the block. Any
 // other failure commits nothing.
 func ApplyFailedTransaction(slotCtx *sealevel.SlotCtx, tx *solana.Transaction, output LoadAndExecuteTransactionOutput) (*fees.TxFeeInfo, error) {
+	return ApplyFailedTransactionWithFeed(slotCtx, 0, tx, output, false)
+}
+
+// ApplyFailedTransactionWithFeed commits a failed producer transaction and
+// records its fee-payer/nonce writes and transaction status when recordFeed is true.
+func ApplyFailedTransactionWithFeed(slotCtx *sealevel.SlotCtx, txIdx int, tx *solana.Transaction, output LoadAndExecuteTransactionOutput, recordFeed bool) (*fees.TxFeeInfo, error) {
 	txErr := output.ProcessingResult.TransactionError
 	if txErr == nil {
 		return nil, fmt.Errorf("failed transaction has no transaction error")
@@ -146,8 +205,20 @@ func ApplyFailedTransaction(slotCtx *sealevel.SlotCtx, tx *solana.Transaction, o
 	if slotCtx == nil || tx == nil || output.ComputeBudgetLimits == nil || output.FeeInfo == nil {
 		return nil, fmt.Errorf("failed transaction is missing required processing state")
 	}
+	var feedSlot *feedTxSlot
+	var cu uint64
+	if recordFeed {
+		if fc := producerFeedCaptures.get(slotCtx); fc != nil {
+			fc.ensureTxSlots(txIdx + 1)
+			feedSlot = fc.txSlot(txIdx)
+			if feedSlot.begin(tx) {
+				feedSlot.setPreBalances(output.PreBalances, slotCtx, tx)
+			}
+			cu = processTransactionComputeUnits(output.ExecCtx)
+		}
+	}
 
 	// The failure is the transaction's recorded status, not a failure to
 	// publish its fee/nonce effects, so do not return it as an apply error.
-	return handleFailedTx(slotCtx, tx, output.Instrs, output.ComputeBudgetLimits, nil, nil)
+	return handleFailedTxWithFeed(slotCtx, tx, output.Instrs, output.ComputeBudgetLimits, nil, nil, nil, feedSlot, cu, txErr)
 }

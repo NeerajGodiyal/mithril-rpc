@@ -84,6 +84,23 @@ func (w *workAhead) race(idx int, e *workAheadEntry, cancel *atomic.Bool) (*Load
 	input := transactionExecutionInput(w.slotCtx, w.txs[idx], w.txMeta(idx), raceArena, false, false)
 	input.Speculative = true
 	input.SpeculativeCancel = cancel
+	if w.fullMeta != nil && w.fullMeta(idx) {
+		input.CapturePreBalances = true
+		if w.preBalancesBuf != nil && len(w.txs[idx].Message.AccountKeys) > 0 {
+			input.PreBalancesBuf = w.preBalancesBuf(idx, len(w.txs[idx].Message.AccountKeys))
+		}
+		input.RecordLogs = true
+		input.boundedMetadata = true
+		input.RecordInnerInstructions = true
+		if w.logSlab != nil {
+			input.LogSlab = w.logSlab(idx)
+		}
+	} else if w.wantPreBalances != nil && w.wantPreBalances(idx) {
+		input.CapturePreBalances = true
+		if w.preBalancesBuf != nil && len(w.txs[idx].Message.AccountKeys) > 0 {
+			input.PreBalancesBuf = w.preBalancesBuf(idx, len(w.txs[idx].Message.AccountKeys))
+		}
+	}
 	out, panicked, _ := workAheadExecute(input)
 	e.mu.Lock()
 	defer e.mu.Unlock()

@@ -456,3 +456,55 @@ func TestTransactionTokenPartialGroupRecreatedMint(t *testing.T) {
 		}
 	}
 }
+
+func TestTransactionTokenSkipsNonTokenTransactions(t *testing.T) {
+	payer, key, mintKey := solana.PublicKey{1}, solana.PublicKey{2}, solana.PublicKey{3}
+	mint := tokenCaptureMint(mintKey, solana.TokenProgramID, 6, 82)
+	account := tokenCaptureAccount(key, mintKey, solana.TokenProgramID, 42, 165)
+	ctx := tokenCaptureContext(t, mint, account)
+
+	nonTokenTx := &solana.Transaction{
+		Signatures: make([]solana.Signature, 1),
+		Message: solana.Message{
+			Header: solana.MessageHeader{
+				NumRequiredSignatures: 1,
+			},
+			AccountKeys: []solana.PublicKey{payer, key, solana.SystemProgramID},
+			Instructions: []solana.CompiledInstruction{{
+				ProgramIDIndex: 2,
+				Accounts:       []uint16{0, 1},
+			}},
+		},
+	}
+	tokenTx := tokenCaptureTransaction(payer, key)
+
+	group, err := prepareTransactionTokenGroupMode(ctx, []*solana.Transaction{nonTokenTx, tokenTx}, true)
+	require.NoError(t, err)
+	require.NotNil(t, group)
+
+	preNon, err := captureTransactionTokenSnapshotFast(ctx, nonTokenTx, false, true)
+	require.NoError(t, err)
+	require.Nil(t, preNon.Mints)
+	require.Nil(t, preNon.Balances)
+
+	preTok, err := captureTransactionTokenSnapshotFast(ctx, tokenTx, true, true)
+	require.NoError(t, err)
+	require.NoError(t, ctx.SetAccount(key, tokenCaptureAccount(key, mintKey, solana.TokenProgramID, 99, 165)))
+	postNon, err := captureTransactionTokenSnapshotFast(ctx, nonTokenTx, true, true)
+	require.NoError(t, err)
+	postTok, err := captureTransactionTokenSnapshotFast(ctx, tokenTx, true, true)
+	require.NoError(t, err)
+
+	preNonBal, postNonBal, err := group.resolve(preNon, postNon)
+	require.NoError(t, err)
+	require.Empty(t, preNonBal)
+	require.Empty(t, postNonBal)
+
+	preTokBal, postTokBal, err := group.resolve(preTok, postTok)
+	require.NoError(t, err)
+	require.Len(t, preTokBal, 1)
+	require.Len(t, postTokBal, 1)
+	require.Equal(t, uint64(42), preTokBal[0].Amount)
+	require.Equal(t, uint64(99), postTokBal[0].Amount)
+	require.Equal(t, uint8(6), preTokBal[0].Decimals)
+}

@@ -84,8 +84,9 @@ type blockExecution struct {
 	// Retained across global metric resets while a speculative stream waits.
 	accountLoader metrics.AccountLoader
 
-	metadata *blockMetadataCapture
-	results  *blockResultCapture
+	metadata    *blockMetadataCapture
+	results     *blockResultCapture
+	feedCapture *feedBlockCapture
 }
 
 // newBlockExecution installs the per-bank trace task, the stage watchdog and
@@ -533,7 +534,9 @@ func (exec *blockExecution) runTransactionGroup(txs []*solana.Transaction, execu
 		return nil, nil, errors.New("streaming group has unresolved address tables")
 	}
 	metadata := exec.metadata.beginGroup(slotCtx, txs, workers)
+	feedMeta := exec.feedCapture.beginMetadataGroup(slotCtx, txs, base)
 	results := exec.results.beginGroup(len(txs))
+	exec.feedCapture.ensureTxSlots(base + len(txs))
 	var plan *dependencyPlan
 	if workers > 1 {
 		plannerBuildStart := time.Now()
@@ -547,12 +550,13 @@ func (exec *blockExecution) runTransactionGroup(txs []*solana.Transaction, execu
 				continue
 			}
 			var txErr error
-			feeInfos[idx], computeUnits[idx], txErr = processTransactionWithResult(slotCtx, &exec.sigverifyWg, tx, nil, dbgOpts, nil, shouldVerifySignatures, nil, nil, metadata.transaction(idx), results.transaction(idx))
+			feeInfos[idx], computeUnits[idx], txErr = processTransactionWithResultAndFeed(slotCtx, &exec.sigverifyWg, tx, nil, dbgOpts, nil, shouldVerifySignatures, nil, nil, metadata.transaction(idx), results.transaction(idx), exec.feedCapture.txSlot(base+idx))
 			if feeInfos[idx] == nil {
 				return nil, nil, unprocessableTransactionError(base+idx, txErr)
 			}
 		}
 		exec.metadata.finishGroup(metadata)
+		exec.feedCapture.finishMetadataGroup(feedMeta, base, len(txs))
 		return feeInfos, computeUnits, nil
 	}
 
@@ -569,17 +573,34 @@ func (exec *blockExecution) runTransactionGroup(txs []*solana.Transaction, execu
 		// execution could never be adopted.
 		workAhead = nil
 	}
+	exec.feedCapture.setDirectMappingFrozen(slotCtx)
+	if workAhead != nil && feedMeta != nil {
+		workAhead.setFullMeta(func(idx int) bool {
+			return exec.feedCapture.txSlot(base + idx).wantsFullMeta()
+		})
+		workAhead.setLogSlab(func(idx int) *sealevel.LogSlab {
+			return exec.feedCapture.txSlot(base + idx).logSlab()
+		})
+	}
+	if workAhead != nil && exec.feedCapture != nil {
+		workAhead.setWantPreBalances(func(idx int) bool {
+			return exec.feedCapture.txSlot(base + idx).wantsPreBalancesForTx(txs[idx])
+		})
+		workAhead.setPreBalancesBuf(func(idx, n int) []uint64 {
+			return exec.feedCapture.txSlot(base + idx).allocBalancePair(n)
+		})
+	}
 	processTx := func(workerIdx, idx int) {
 		if !execute[idx] {
 			return
 		}
 		workerArena := borrowedAccountArena(exec.block, workerIdx)
 		executed, release := workAhead.claim(idx)
-		if metadata.transaction(idx) != nil {
+		if metadata.transaction(idx) != nil || (exec.feedCapture.txSlot(base+idx).wantsFullMeta() && executed != nil && !executed.CapturedFullMeta) {
 			executed = nil // a captured transaction executes here, not early
 		}
 		execStart := time.Now()
-		feeInfos[idx], computeUnits[idx], txErrors[idx] = processTransactionWithResult(slotCtx, &exec.sigverifyWg, txs[idx], nil, dbgOpts, workerArena, shouldVerifySignatures, executed, timings.at(workerIdx), metadata.transaction(idx), results.transaction(idx))
+		feeInfos[idx], computeUnits[idx], txErrors[idx] = processTransactionWithResultAndFeed(slotCtx, &exec.sigverifyWg, txs[idx], nil, dbgOpts, workerArena, shouldVerifySignatures, executed, timings.at(workerIdx), metadata.transaction(idx), results.transaction(idx), exec.feedCapture.txSlot(base+idx))
 		execElapsed := time.Since(execStart)
 		release()
 		workAhead.verify(idx, txErrors[idx], computeUnits[idx])
@@ -630,6 +651,7 @@ func (exec *blockExecution) runTransactionGroup(txs []*solana.Transaction, execu
 		}
 	}
 	exec.metadata.finishGroup(metadata)
+	exec.feedCapture.finishMetadataGroup(feedMeta, base, len(txs))
 	return feeInfos, computeUnits, nil
 }
 
@@ -762,6 +784,19 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 	start = time.Now()
 	writableAccts, modifiedAccts, matchedPrehash := compileAccountsWithPrehash(slotCtx, block, rentAccts, voteVersions, exec.streamPrehash)
 	metrics.GlobalBlockReplay.CompileWritableAndModifiedAccts.AddTimingSince(start)
+	var feedBankEndDone chan struct{}
+	if exec.feedCapture != nil {
+		feedBankEndDone = make(chan struct{})
+		go func() {
+			defer close(feedBankEndDone)
+			exec.feedCapture.preSealOwned(block, modifiedAccts)
+		}()
+		defer func() {
+			if feedBankEndDone != nil {
+				<-feedBankEndDone
+			}
+		}()
+	}
 	start = time.Now()
 	ensureParentsErr := ensureParentAccountsForModified(slotCtx, modifiedAccts)
 	metrics.GlobalBlockReplay.EnsureParentAccountsForModified.AddTimingSince(start)
@@ -885,6 +920,13 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 		exec.sigverifyWg.Wait()
 		exec.metadata.seal(block, slotCtx)
 		exec.results.seal(block)
+	}
+	if feedBankEndDone != nil {
+		<-feedBankEndDone
+		feedBankEndDone = nil
+	}
+	if !block.PrivateReplay {
+		feedCaptures.put(slotCtx, exec.feedCapture)
 	}
 	exec.recordStages()
 	return slotCtx, err
